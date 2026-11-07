@@ -1,0 +1,670 @@
+/* 平台壳：左页签 / 中对话 / 右面板。
+   三件事：拉页签、切页签（换 SSE 会话）、发消息/看牧笛时间线。
+   右栏是 iframe —— 垂类想换面板只换 iframe 的 src，壳不用改。 */
+
+const tabsEl = document.getElementById('tabs');
+const chat = document.getElementById('chat');
+const modeBadge = document.getElementById('mode');
+const chatTitle = document.getElementById('chat-title');
+const panelTitleText = document.querySelector('#panel-title span');
+const panel = document.getElementById('panel');
+const form = document.getElementById('say-form');
+const input = document.getElementById('say-input');
+
+const KIND_LABEL = { agent: '智能体', flute: '牧笛', vertical: '垂类' };
+
+/* 手机：两级结构（会话列表 → 会话）。桌面端不用这套。 */
+const mqMobile = window.matchMedia('(max-width: 900px)');
+const backBtn = document.getElementById('back-btn');
+const topTitle = document.getElementById('top-title');
+const panelColEl = document.getElementById('col-panel');
+const meEl = document.getElementById('me');
+const meName = document.getElementById('me-name');
+const avatarEl = document.getElementById('avatar');
+const menuEl = document.getElementById('me-menu');
+const menuName = document.getElementById('menu-name');
+const menuAvatar = document.getElementById('menu-avatar');
+const modeBadgeEl = document.getElementById('mode');
+
+function isMobile() { return mqMobile.matches; }
+
+function enterList() {
+  if (!isMobile()) return;
+  document.body.classList.add('mobile-list');
+  document.body.classList.remove('mobile-chat');
+  state.activeId = '';
+  [...tabsEl.children].forEach((li) => li.classList.remove('active'));
+  backBtn.hidden = true;
+  if (meEl) meEl.hidden = false;
+  topTitle.hidden = true;
+  if (panelColEl) panelColEl.classList.remove('open');
+  chat.innerHTML = '';
+  stopLive();
+  modeBadge.textContent = '';
+  modeBadge.hidden = true;
+}
+
+function enterChat(tab) {
+  if (!isMobile()) return;
+  document.body.classList.remove('mobile-list');
+  document.body.classList.add('mobile-chat');
+  backBtn.hidden = false;
+  if (meEl) meEl.hidden = true;
+  topTitle.hidden = false;
+  topTitle.textContent = tab.title;
+  if (panelColEl) panelColEl.classList.remove('open');
+  modeBadge.hidden = false;
+  const avatar = document.getElementById('avatar');
+  if (avatar) avatar.hidden = true;
+}
+const PLACEHOLDER = {
+  agent: '对牧羊人说点什么…',
+  flute: '牧笛通道：当前只读（人类身份发送待接入）',
+  vertical: '垂类面板…',
+};
+
+const state = { tabs: [], activeId: '', es: null, timer: null, lastStory: null };
+let currentUser = null;
+
+function csrfToken() {
+  const hit = document.cookie.split('; ').find((c) => c.startsWith('sh_csrf='));
+  return hit ? decodeURIComponent(hit.split('=').slice(1).join('=')) : '';
+}
+
+function needLogin(res) {
+  if (res.status === 401) { location.href = 'login'; return true; }
+  return false;
+}
+
+function el(tag, cls, text) {
+  const n = document.createElement(tag);
+  if (cls) n.className = cls;
+  if (text != null) n.textContent = text;
+  return n;
+}
+
+function scrollDown() { chat.scrollTop = chat.scrollHeight; }
+
+function shortTime(raw) {
+  const s = String(raw || '');
+  const m = s.match(/(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})/);
+  if (!m) return '';
+  const today = new Date();
+  const sameDay = Number(m[2]) === today.getMonth() + 1 && Number(m[3]) === today.getDate();
+  return sameDay ? `${m[4]}:${m[5]}` : `${m[2]}-${m[3]}`;
+}
+
+function note(text, isError) {
+  chat.appendChild(el('div', isError ? 'op err' : 'op', text));
+  scrollDown();
+}
+
+function bubble(who, text, mine) {
+  const n = el('div', mine ? 'msg me' : 'msg');
+  n.appendChild(el('span', 'meta', who));
+
+  const body = el('div', 'body');
+  // 智能体发来的按 Markdown 渲染（渲染器先转义再加标签）；自己说的原样显示
+  if (!mine && window.ShellMD) body.innerHTML = window.ShellMD.render(text);
+  else body.textContent = text;
+
+  n.appendChild(body);
+  n.dataset.text = String(text == null ? '' : text);
+  chat.appendChild(n);
+  scrollDown();
+  return n;
+}
+
+function shortLabel(name, id) {
+  return (name && name !== id) ? name : shortSender(id);
+}
+
+function shortSender(id) {
+  if (!id) return '?';
+  const tail = String(id).split(':').pop();
+  return tail.replace(/-sheep$/, '羊').replace(/^shepherd-/, '');
+}
+
+/* ── 页签 ───────────────────────────────────────────── */
+
+async function loadTabs() {
+  const res = await fetch('api/tabs');
+  if (needLogin(res)) return;
+  state.tabs = await res.json();
+
+  tabsEl.innerHTML = '';
+  state.tabs.forEach((t) => {
+    const li = el('li', 'tab');
+    li.dataset.id = t.id;
+
+    const head = el('div', 'tab-head');
+    head.appendChild(el('span', 'tab-title', t.title));
+    head.appendChild(el('span', 'tab-kind', KIND_LABEL[t.kind] || t.kind));
+    li.appendChild(head);
+
+    if (t.last) {
+      const sum = el('div', 'tab-last', String(t.last).replace(/\s+/g, ' ').slice(0, 60));
+      if (t.last_at) sum.appendChild(el('span', 'tab-time', shortTime(t.last_at)));
+      li.appendChild(sum);
+    }
+
+    li.addEventListener('click', () => activate(t.id));
+    tabsEl.appendChild(li);
+  });
+
+  if (isMobile()) {
+    enterList();                       // 手机上先给会话列表，不自动进会话
+  } else if (state.tabs.length) {
+    activate(state.tabs[0].id);
+  }
+}
+
+function activate(id) {
+  const tab = state.tabs.find((t) => t.id === id);
+  if (!tab) return;
+
+  state.activeId = id;
+  [...tabsEl.children].forEach((li) => li.classList.toggle('active', li.dataset.id === id));
+
+  chatTitle.textContent = tab.title;
+  if (panelTitleText) {
+    panelTitleText.textContent = tab.vertical || (tab.kind === 'vertical' ? '垂类面板' : '当前 Story');
+  }
+
+  const src = tab.panel || 'panel/default.html';
+  if (panel.getAttribute('src') !== src) panel.setAttribute('src', src);
+
+  chat.innerHTML = '';
+  state.lastStory = null;
+  pushContext();
+
+  enterChat(tab);
+
+  stopLive();
+  if (tab.kind === 'flute') startFlute(tab);
+  else startChat(tab);
+}
+
+function pushContext() {
+  const tab = state.tabs.find((t) => t.id === state.activeId);
+  if (!tab || !panel.contentWindow) return;
+  panel.contentWindow.postMessage({ type: 'context', payload: { tab, active: state.activeId } }, '*');
+  if (state.lastStory) panel.contentWindow.postMessage({ type: 'story', payload: state.lastStory }, '*');
+}
+
+panel.addEventListener('load', pushContext);
+
+window.addEventListener('message', (ev) => {
+  const msg = ev.data;
+  if (!msg) return;
+  if (msg.type === 'activate' && msg.tabId) activate(msg.tabId);
+  if (msg.type === 'ready') pushContext();
+});
+
+/* ── 直连智能体：SSE ─────────────────────────────────── */
+
+function stopLive() {
+  if (state.es) { state.es.close(); state.es = null; }
+  if (state.timer) { clearInterval(state.timer); state.timer = null; }
+}
+
+async function startChat(tab) {
+  input.disabled = false;
+  input.placeholder = PLACEHOLDER.agent;
+  modeBadge.textContent = '连接中…';
+
+  await loadHistory(tab);
+
+  const es = new EventSource(`events?session=${encodeURIComponent(tab.id)}`);
+  state.es = es;
+  setTimeout(() => { chat.scrollTop = chat.scrollHeight; }, 60);
+
+  es.onopen = () => { modeBadge.textContent = '实时连接已建立'; modeBadge.classList.add('ok'); };
+  es.onerror = () => { modeBadge.textContent = '断开，自动重连中…'; modeBadge.classList.remove('ok'); };
+
+  es.onmessage = (ev) => {
+    let m;
+    try { m = JSON.parse(ev.data); } catch { return; }
+    if (m.tab && m.tab !== state.activeId) return;
+
+    switch (m.type) {
+      case 'message': bubble(m.who || '牧羊人', m.text || ''); break;
+      case 'delta':   bubble('牧羊人', m.text || ''); break;
+      case 'typing':
+        modeBadge.textContent = m.state === 'start' ? '思考中…' : '实时连接已建立';
+        modeBadge.classList.toggle('ok', m.state !== 'start');
+        break;
+      case 'story':
+        state.lastStory = m.story;
+        if (panel.contentWindow) panel.contentWindow.postMessage({ type: 'story', payload: m.story }, '*');
+        break;
+      case 'error':   note(m.text || '未知错误', true); break;
+      case 'done':    modeBadge.textContent = '实时连接已建立'; modeBadge.classList.add('ok'); break;
+    }
+  };
+}
+
+/* ── 历史：进会话时把之前的对话补回来 ─────────────────── */
+
+async function loadHistory(tab) {
+  try {
+    const res = await fetch(`api/history?tab=${encodeURIComponent(tab.id)}&limit=80`);
+    if (needLogin(res)) return;
+    const data = await res.json();
+    if (!data.ok) return;
+    (data.messages || []).forEach((m) => {
+      const mine = m.role === 'user';
+      bubble(mine ? '我' : (tab.title || '牧羊人'), m.content || '', mine);
+    });
+    scrollDown();
+  } catch {
+    /* 历史读不到不影响新消息 */
+  }
+}
+
+/* ── 牧笛通道：只读时间线（轮询）────────────────────── */
+
+function startFlute(tab) {
+  input.disabled = true;
+  input.placeholder = PLACEHOLDER.flute;
+  modeBadge.textContent = '牧笛 · 只读';
+  modeBadge.classList.remove('ok');
+
+  if (!tab.channel) {
+    note(tab.error || '牧笛通道未就绪', true);
+    return;
+  }
+
+  let rendered = '';
+  const tick = async () => {
+    try {
+      const res = await fetch(`api/flute/messages?channel=${encodeURIComponent(tab.channel)}&limit=50`);
+      if (needLogin(res)) return;
+      const data = await res.json();
+      if (!data.ok) { note(data.error || '读取失败', true); return; }
+
+      const sig = data.messages.map((m) => m.id).join(',');
+      if (sig === rendered) return;
+      rendered = sig;
+
+      chat.innerHTML = '';
+      if (!data.messages.length) { note('这个通道还没有消息'); return; }
+      data.messages.forEach((m) => {
+        const item = el('div', 'a2a');
+        item.dataset.type = m.msg_type || 'chat';
+        const row = el('div', 'row');
+        row.appendChild(el('span', 'from', shortLabel(m.sender_name, m.sender)));
+        if (m.to) { row.appendChild(el('span', null, '→')); row.appendChild(el('span', 'to', shortSender(m.to))); }
+        row.appendChild(el('span', 'type', (m.msg_type || '').toUpperCase()));
+        if (m.created_at) row.appendChild(el('span', 'type', m.created_at.slice(11, 16)));
+        item.appendChild(row);
+        item.appendChild(el('div', 'body', m.text));
+        chat.appendChild(item);
+      });
+      scrollDown();
+      modeBadge.textContent = `牧笛 · ${data.messages.length} 条`;
+    } catch (err) {
+      note(`读取失败：${err}`, true);
+    }
+  };
+
+  tick();
+  state.timer = setInterval(tick, 2500);
+}
+
+/* ── 发送（仅直连智能体页签）────────────────────────── */
+
+/* iOS 键盘高度：让输入区跟着键盘上移，而不是被盖住 */
+if (window.visualViewport) {
+  const syncViewport = () => {
+    document.documentElement.style.setProperty('--vvh', `${window.visualViewport.height}px`);
+  };
+  window.visualViewport.addEventListener('resize', syncViewport);
+  window.visualViewport.addEventListener('scroll', syncViewport);
+  syncViewport();
+}
+
+/* 输入框自适应高度（最多 5 行左右） */
+function autoGrow() {
+  if (!input || input.tagName !== 'TEXTAREA') return;
+  input.style.height = 'auto';
+  input.style.height = Math.min(input.scrollHeight, 132) + 'px';
+}
+
+if (input) {
+  input.addEventListener('input', autoGrow);
+  input.addEventListener('keydown', (ev) => {
+    // 回车发送，Shift+回车换行；中文输入法组字中不拦
+    if (ev.key === 'Enter' && !ev.shiftKey && !ev.isComposing) {
+      ev.preventDefault();
+      form.requestSubmit();
+    }
+  });
+}
+
+form.addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  const text = input.value.trim();
+  if (!text) return;
+
+  const tab = state.tabs.find((t) => t.id === state.activeId);
+  if (!tab || tab.kind === 'flute') return;
+
+  const mine = el('div', 'msg me');
+  mine.appendChild(el('span', 'meta', '我'));
+  mine.appendChild(document.createTextNode(text));
+  chat.appendChild(mine);
+  scrollDown();
+
+  input.value = '';
+  autoGrow();
+
+  try {
+    const res = await fetch('say', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-csrf-token': csrfToken() },
+      body: JSON.stringify({ text, tab: state.activeId, session: state.activeId }),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      note(`上行失败 HTTP ${res.status}${err.error ? '：' + err.error : ''}`, true);
+    }
+  } catch (err) {
+    note(`上行失败：${err}`, true);
+  }
+});
+
+/* ── 账户：头像 / 名称 / 菜单 ───────────────────────── */
+
+function avatarKey() {
+  const name = (currentUser && currentUser.username) || '';
+  return 'sh_avatar:' + name;
+}
+
+/* 头像：有自定义就显示图，没有就显示首字母 */
+function paintAvatar() {
+  const name = (currentUser && currentUser.username) || '';
+  const initial = (name || '?').charAt(0).toUpperCase();
+  let src = '';
+  try { src = localStorage.getItem(avatarKey()) || ''; } catch (_) { /* 隐私模式 */ }
+
+  [avatarEl, menuAvatar].forEach((node) => {
+    if (!node) return;
+    if (src) {
+      node.style.backgroundImage = 'url("' + src + '")';
+      node.textContent = '';
+      node.classList.add('has-img');
+    } else {
+      node.style.backgroundImage = '';
+      node.textContent = initial;
+      node.classList.remove('has-img');
+    }
+  });
+
+  if (meName) meName.textContent = name || '未登录';
+  if (menuName) menuName.textContent = name || '未登录';
+}
+
+function setMenu(open) {
+  if (!menuEl) return;
+  menuEl.hidden = !open;
+  if (meEl) meEl.setAttribute('aria-expanded', open ? 'true' : 'false');
+  if (!open) {
+    const box = document.getElementById('logout-confirm');
+    if (box) box.hidden = true;
+  }
+}
+
+/* 上传头像：先裁成 128×128 再存 localStorage，别把原图塞进去 */
+function bindAvatar() {
+  const file = document.getElementById('avatar-file');
+  const pick = document.getElementById('pick-avatar');
+  const reset = document.getElementById('reset-avatar');
+
+  if (pick && file) {
+    pick.addEventListener('click', () => { file.value = ''; file.click(); });
+    file.addEventListener('change', () => {
+      const f = file.files && file.files[0];
+      if (!f || !/^image\//.test(f.type)) return;
+      const reader = new FileReader();
+      reader.onload = () => {
+        const img = new Image();
+        img.onload = () => {
+          const S = 128;
+          const c = document.createElement('canvas');
+          c.width = S; c.height = S;
+          const g = c.getContext('2d');
+          const k = Math.max(S / img.width, S / img.height);
+          const w = img.width * k, h = img.height * k;
+          g.drawImage(img, (S - w) / 2, (S - h) / 2, w, h);
+          try { localStorage.setItem(avatarKey(), c.toDataURL('image/jpeg', 0.85)); } catch (_) { /* 存不下不阻断 */ }
+          paintAvatar();
+          setMenu(false);
+        };
+        img.src = String(reader.result);
+      };
+      reader.readAsDataURL(f);
+    });
+  }
+
+  if (reset) {
+    reset.addEventListener('click', () => {
+      try { localStorage.removeItem(avatarKey()); } catch (_) { /* 忽略 */ }
+      paintAvatar();
+      setMenu(false);
+    });
+  }
+}
+
+function bindMenu() {
+  if (meEl) {
+    meEl.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      setMenu(menuEl.hidden);
+    });
+  }
+  document.addEventListener('click', (ev) => {
+    if (!menuEl || menuEl.hidden) return;
+    if (menuEl.contains(ev.target) || (meEl && meEl.contains(ev.target))) return;
+    setMenu(false);
+  });
+
+  const logout = document.getElementById('logout');
+  const box = document.getElementById('logout-confirm');
+  const cancel = document.getElementById('logout-cancel');
+  const yes = document.getElementById('logout-yes');
+
+  if (logout) logout.addEventListener('click', () => { if (box) box.hidden = false; });
+  if (cancel) cancel.addEventListener('click', () => { if (box) box.hidden = true; });
+  if (yes) yes.addEventListener('click', async () => {
+    yes.disabled = true;
+    await fetch('api/logout', { method: 'POST', headers: { 'x-csrf-token': csrfToken() } });
+    location.href = 'login';
+  });
+}
+
+async function loadMe() {
+  try {
+    const res = await fetch('api/me');
+    if (needLogin(res)) return;
+    const data = await res.json();
+    if (data.user) currentUser = data.user;
+  } catch (_) { /* 读不到也不挡聊天 */ }
+  bindAvatar();
+  bindMenu();
+  paintAvatar();
+}
+
+/* ── 搜索：会话名 / 最后一条 / 当前对话 ─────────────── */
+
+const searchWrap = document.getElementById('search');
+const searchInput = document.getElementById('search-input');
+const searchResults = document.getElementById('search-results');
+
+function snippet(text, q) {
+  const t = String(text || '').replace(/\s+/g, ' ');
+  const i = q ? t.toLowerCase().indexOf(q.toLowerCase()) : -1;
+  const start = Math.max(0, i - 16);
+  return (start > 0 ? '…' : '') + t.slice(start, start + 70) + (t.length > start + 70 ? '…' : '');
+}
+
+function openSearch() {
+  if (!searchWrap) return;
+  searchWrap.hidden = false;
+  if (searchInput) { searchInput.value = ''; searchInput.focus(); }
+  renderResults('');
+}
+
+function closeSearch() {
+  if (searchWrap) searchWrap.hidden = true;
+}
+
+function renderResults(q) {
+  if (!searchResults) return;
+  const query = String(q || '').trim();
+  searchResults.innerHTML = '';
+
+  if (!query) {
+    searchResults.appendChild(el('div', 'search-hint', '搜会话名、最后一条消息，或当前对话里的内容'));
+    return;
+  }
+
+  const ql = query.toLowerCase();
+  const hits = [];
+
+  state.tabs.forEach((t) => {
+    const hay = ((t.title || '') + ' ' + (t.last || '')).toLowerCase();
+    if (hay.indexOf(ql) >= 0) hits.push({ kind: 'tab', tab: t });
+  });
+  [...chat.children].forEach((node) => {
+    const raw = node.dataset && node.dataset.text;
+    if (raw && raw.toLowerCase().indexOf(ql) >= 0) hits.push({ kind: 'msg', node: node, text: raw });
+  });
+
+  if (!hits.length) {
+    searchResults.appendChild(el('div', 'search-hint', '没有匹配的内容'));
+    return;
+  }
+
+  hits.slice(0, 40).forEach((h) => {
+    const btn = el('button', 'search-item');
+    btn.type = 'button';
+    if (h.kind === 'tab') {
+      btn.appendChild(el('span', 'si-kind', '会话'));
+      btn.appendChild(el('span', 'si-title', h.tab.title || h.tab.id));
+      if (h.tab.last) btn.appendChild(el('span', 'si-text', snippet(h.tab.last, query)));
+      btn.addEventListener('click', () => { closeSearch(); activate(h.tab.id); });
+    } else {
+      const mine = h.node.classList.contains('me');
+      btn.appendChild(el('span', 'si-kind', mine ? '我' : '对话'));
+      btn.appendChild(el('span', 'si-title', snippet(h.text, query)));
+      btn.addEventListener('click', () => {
+        closeSearch();
+        h.node.classList.add('hit');
+        h.node.scrollIntoView({ block: 'center', behavior: 'smooth' });
+        setTimeout(() => h.node.classList.remove('hit'), 1600);
+      });
+    }
+    searchResults.appendChild(btn);
+  });
+  searchResults.appendChild(el('div', 'search-hint', '共 ' + hits.length + ' 处'));
+}
+
+const searchBtn = document.getElementById('search-btn');
+const searchClose = document.getElementById('search-close');
+if (searchBtn) searchBtn.addEventListener('click', openSearch);
+if (searchClose) searchClose.addEventListener('click', closeSearch);
+if (searchInput) searchInput.addEventListener('input', (ev) => renderResults(ev.target.value));
+if (searchWrap) {
+  searchWrap.addEventListener('click', (ev) => { if (ev.target === searchWrap) closeSearch(); });
+}
+
+/* ── 手机：右栏抽屉 ───────────────────────────────── */
+
+const panelCol = document.getElementById('col-panel');
+const panelToggle = document.getElementById('panel-toggle');
+const panelClose = document.getElementById('panel-close');
+
+if (backBtn) backBtn.addEventListener('click', enterList);
+if (panelToggle) panelToggle.addEventListener('click', () => panelCol.classList.toggle('open'));
+if (panelClose) panelClose.addEventListener('click', () => panelCol.classList.remove('open'));
+
+/* 横竖屏 / 窗口变化：回到对应结构 */
+mqMobile.addEventListener('change', (ev) => {
+  document.body.classList.remove('mobile-list', 'mobile-chat');
+  if (backBtn) backBtn.hidden = true;
+  if (meEl) meEl.hidden = false;
+  if (topTitle) topTitle.hidden = true;
+  if (ev.matches) {
+    enterList();
+  } else if (state.tabs.length) {
+    activate(state.tabs[0].id);
+  }
+});
+
+loadMe();
+loadTabs();
+
+
+/* ── 设置：外观 ─────────────────────────────────────── */
+
+const settingsEl = document.getElementById('settings');
+const appearanceEl = document.getElementById('appearance');
+const appearanceHint = document.getElementById('appearance-hint');
+const APPEARANCE_LABEL = { system: '跟随系统', time: '跟随时间', light: '浅色', dark: '深色' };
+
+function paintAppearance() {
+  if (!appearanceEl || !window.ShellTheme) return;
+  const mode = ShellTheme.get();
+  const theme = ShellTheme.resolve(mode);
+  const dark = theme === 'dark';
+
+  [...appearanceEl.querySelectorAll('button')].forEach((b) => {
+    b.setAttribute('aria-checked', b.dataset.mode === mode ? 'true' : 'false');
+  });
+
+  if (appearanceHint) {
+    let why = '';
+    if (mode === 'time') {
+      const hhmm = new Date().toTimeString().slice(0, 5);
+      why = `（现在 ${hhmm} → ${dark ? '深色' : '浅色'}）`;
+    } else if (mode === 'system') {
+      why = `（系统当前是${dark ? '深色' : '浅色'}）`;
+    }
+    appearanceHint.textContent = `当前：${APPEARANCE_LABEL[mode] || mode}${why}`;
+  }
+}
+
+function openSettings() {
+  if (!settingsEl) return;
+  setMenu(false);
+  settingsEl.hidden = false;
+  paintAppearance();
+}
+
+function closeSettings() {
+  if (settingsEl) settingsEl.hidden = true;
+}
+
+if (appearanceEl) {
+  appearanceEl.addEventListener('click', (ev) => {
+    const btn = ev.target.closest('button[data-mode]');
+    if (!btn || !window.ShellTheme) return;
+    ShellTheme.set(btn.dataset.mode);
+    paintAppearance();
+  });
+}
+const openSettingsBtn = document.getElementById('open-settings');
+const settingsCloseBtn = document.getElementById('settings-close');
+if (openSettingsBtn) openSettingsBtn.addEventListener('click', openSettings);
+if (settingsCloseBtn) settingsCloseBtn.addEventListener('click', closeSettings);
+if (settingsEl) {
+  settingsEl.addEventListener('click', (ev) => { if (ev.target === settingsEl) closeSettings(); });
+}
+document.addEventListener('keydown', (ev) => {
+  if (ev.key !== 'Escape') return;
+  setMenu(false);
+  closeSearch();
+  closeSettings();
+});
+

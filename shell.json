@@ -1,0 +1,30 @@
+{
+  "api_version": 1,
+  "name": "shepherd-web",
+  "version": "0.1.0",
+  "description": "牧羊人的基础 Web 界面：左（会话列表）中（对话）右（面板槽），含登录页。垂类在右栏插自己的面板，不复制本仓。",
+  "ui": "ui",
+  "endpoints": [
+    "GET /",
+    "GET /login",
+    "POST /api/login",
+    "POST /api/setup",
+    "POST /api/logout",
+    "GET /api/me",
+    "GET /api/tabs",
+    "GET /api/history",
+    "GET /api/vertical",
+    "GET /panel/default.html",
+    "GET /ui/*",
+    "GET /events",
+    "POST /say",
+    "GET /api/flute/channels",
+    "GET /api/flute/messages",
+    "POST /api/flute/send"
+  ],
+  "notes": [
+    "壳只通过 HTTP/SSE 与内核说话，不 import 内核代码",
+    "所有资源用相对路径（ui/…、panel/…），这样挂在 /app/ 这类子路径下也不会 404",
+    "垂类替换右栏的方式：内核 /api/tabs 把 panel 指向 vertical/<name>/<panel>"
+  ]
+}

@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="shell" content="shepherd-web/0.3.0">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+  <title>牧羊人 · Web</title>
+  <!-- 先定主题再加载样式，避免首屏闪一下 -->
+  <script src="ui/theme.js?v=6"></script>
+  <link rel="stylesheet" href="ui/base.css?v=6">
+  <link rel="stylesheet" href="ui/theme.css?v=6">
+</head>
+<body>
+  <header>
+    <button class="ghost only-mobile" id="back-btn" type="button" aria-label="返回会话列表" hidden>‹</button>
+
+    <!-- 左上角：头像 + 名称（点开是账号菜单） -->
+    <button class="me" id="me" type="button" aria-haspopup="true" aria-expanded="false" aria-label="账号菜单">
+      <span class="avatar" id="avatar" aria-hidden="true">·</span>
+      <span class="me-name" id="me-name">…</span>
+    </button>
+
+    <span id="top-title" class="top-title" hidden></span>
+    <span class="badge" id="mode" hidden></span>
+    <span class="spacer"></span>
+
+    <!-- 右上角：搜索（退出已移进账号菜单） -->
+    <button class="icon-btn" id="search-btn" type="button" aria-label="搜索聊天" title="搜索">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+           stroke-width="2" stroke-linecap="round" aria-hidden="true">
+        <circle cx="10.5" cy="10.5" r="6.5"></circle>
+        <path d="M20 20l-4.2-4.2"></path>
+      </svg>
+    </button>
+    <button class="ghost only-mobile" id="panel-toggle" type="button" aria-controls="col-panel">面板</button>
+  </header>
+
+  <!-- 账号菜单：头像 / 退出都在这里 -->
+  <div class="menu" id="me-menu" hidden role="menu" aria-label="账号">
+    <div class="menu-head">
+      <span class="avatar avatar-lg" id="menu-avatar" aria-hidden="true">·</span>
+      <div class="menu-id">
+        <div class="menu-name" id="menu-name">…</div>
+        <div class="menu-sub">已登录</div>
+      </div>
+    </div>
+    <button class="menu-item" id="pick-avatar" type="button" role="menuitem">更换头像…</button>
+    <button class="menu-item" id="reset-avatar" type="button" role="menuitem">恢复默认头像</button>
+    <button class="menu-item" id="open-settings" type="button" role="menuitem">设置…</button>
+    <div class="menu-sep"></div>
+    <button class="menu-item danger" id="logout" type="button" role="menuitem">退出登录</button>
+    <div class="menu-confirm" id="logout-confirm" hidden>
+      <p>退出后需要重新登录，确定吗？</p>
+      <div class="menu-confirm-row">
+        <button class="ghost" id="logout-cancel" type="button">取消</button>
+        <button class="danger-btn" id="logout-yes" type="button">退出</button>
+      </div>
+    </div>
+  </div>
+  <input type="file" id="avatar-file" accept="image/*" hidden>
+
+  <!-- 搜索：会话名 + 最后一条 + 当前对话内容 -->
+  <div class="search-wrap" id="search" hidden>
+    <div class="search-card" role="dialog" aria-label="搜索聊天">
+      <div class="search-row">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+             stroke-width="2" stroke-linecap="round" aria-hidden="true">
+          <circle cx="10.5" cy="10.5" r="6.5"></circle>
+          <path d="M20 20l-4.2-4.2"></path>
+        </svg>
+        <input id="search-input" type="search" placeholder="搜索会话或当前对话…"
+               autocomplete="off" autocapitalize="off" spellcheck="false">
+        <button class="ghost" id="search-close" type="button">取消</button>
+      </div>
+      <div class="search-results" id="search-results"></div>
+    </div>
+  </div>
+
+  <!-- 设置：目前只有外观 -->
+  <div class="search-wrap" id="settings" hidden>
+    <div class="search-card sheet" role="dialog" aria-label="设置">
+      <div class="sheet-head">
+        <strong>设置</strong>
+        <button class="ghost" id="settings-close" type="button">关闭</button>
+      </div>
+      <div class="sheet-body">
+        <div class="field-label">外观</div>
+        <div class="seg" id="appearance" role="radiogroup" aria-label="外观">
+          <button type="button" data-mode="system" role="radio">跟随系统</button>
+          <button type="button" data-mode="time" role="radio">跟随时间</button>
+          <button type="button" data-mode="light" role="radio">浅色</button>
+          <button type="button" data-mode="dark" role="radio">深色</button>
+        </div>
+        <p class="sheet-hint" id="appearance-hint"></p>
+      </div>
+    </div>
+  </div>
+
+  <main class="shell">
+    <!-- 左：智能体 / 通道页签 -->
+    <aside class="col" id="col-tabs">
+      <h2>对话</h2>
+      <ul id="tabs" class="tabs"></ul>
+    </aside>
+
+    <!-- 中：聊天 -->
+    <section class="col" id="col-chat">
+      <h2 id="chat-title">牧羊人</h2>
+      <div id="chat" class="scroll"></div>
+      <form id="say-form">
+        <textarea id="say-input" rows="1" enterkeyhint="send"
+                  placeholder="说点什么…" autocomplete="off" autocapitalize="off"></textarea>
+        <button id="say-send" type="submit">发送</button>
+      </form>
+    </section>
+
+    <!-- 右：Story（默认）/ 垂类面板 -->
+    <section class="col" id="col-panel">
+      <h2 id="panel-title">
+        <span>当前 Story</span>
+        <button class="ghost only-mobile" id="panel-close" type="button">关闭</button>
+      </h2>
+      <iframe id="panel" src="panel/default.html" title="面板"></iframe>
+    </section>
+  </main>
+
+  <script src="ui/md.js?v=6"></script>
+  <script src="ui/app.js?v=6"></script>
+</body>
+</html>

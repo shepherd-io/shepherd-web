@@ -1,0 +1,65 @@
+/* 🎨 换脸只改这个文件 —— 结构在 base.css，不许动 */
+:root {
+  --bg: #0f1115;
+  --panel: #151920;
+  --line: #232a35;
+  --fg: #e6e9ef;
+  --muted: #8b95a5;
+  --bubble: #1b212b;
+  --bubble-me: #1d2a3d;
+  --input-bg: #10141a;
+  --accent: #4c8dff;
+  --accent-fg: #ffffff;
+  --badge-bg: #1d2a3d;
+  --badge-fg: #9dc0ff;
+  --danger: #ff6b6b;
+  --radius: 10px;
+  --font: system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+  --mono: ui-monospace, "SF Mono", Menlo, monospace;
+
+  /* 结构色：换主题时这些也要跟着翻 */
+  --menu-bg: #161a22;
+  --code-bg: #0b0e13;
+  --overlay: rgba(6, 7, 10, .55);
+  --link: #7fb0ff;
+  --icon: #b9c2d0;
+  --seg-on: #23324d;
+  --hover: rgba(255, 255, 255, .055);
+  --line-soft: rgba(255, 255, 255, .07);
+
+  /* A2A 类型色 */
+  --t-task: #7aa2ff;
+  --t-feedback: #ffb454;
+  --t-reply: #59d9a5;
+  --t-deliver: #b48cff;
+}
+
+:root[data-theme="light"] {
+  --bg: #f5f3ee;
+  --panel: #ffffff;
+  --line: #e6e1d7;
+  --fg: #1e1b18;
+  --muted: #6f747c;
+  --bubble: #f1ede4;
+  --bubble-me: #e4ecfb;
+  --input-bg: #ffffff;
+  --accent: #3d6bf5;
+  --accent-fg: #ffffff;
+  --badge-bg: #e8eefc;
+  --badge-fg: #3a62c9;
+  --danger: #c93b3b;
+
+  --menu-bg: #ffffff;
+  --code-bg: #f4f1ea;
+  --overlay: rgba(30, 27, 24, .35);
+  --link: #2f5fd0;
+  --icon: #555b66;
+  --seg-on: #dde8ff;
+  --hover: rgba(30, 27, 24, .05);
+  --line-soft: rgba(30, 27, 24, .08);
+
+  --t-task: #3a62c9;
+  --t-feedback: #a86a12;
+  --t-reply: #1f7a5a;
+  --t-deliver: #6b4bb5;
+}
