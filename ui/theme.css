@@ -6,7 +6,8 @@
   --fg: #e6e9ef;
   --muted: #8b95a5;
   --bubble: #262a31;
-  --bubble-me: #1d2a3d;
+  --bubble-me: #19233a;
+  --header-bg: #151920;
   --input-bg: #10141a;
   --accent: #4c8dff;
   --accent-fg: #ffffff;
@@ -41,7 +42,8 @@
   --fg: #1e1b18;
   --muted: #6f747c;
   --bubble: #f0f1f3;
-  --bubble-me: #e4ecfb;
+  --bubble-me: #d7e3f7;
+  --header-bg: #ffffff;
   --input-bg: #ffffff;
   --accent: #3d6bf5;
   --accent-fg: #ffffff;

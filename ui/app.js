@@ -100,9 +100,28 @@ function note(text, isError) {
   scrollDown();
 }
 
+function avatarColor(name) {
+  // 同一个人恒定同色：按名字做稳定散列（刷新/换设备都一样）
+  const s = String(name || '');
+  let h = 0;
+  for (let i = 0; i < s.length; i += 1) h = (h * 31 + s.charCodeAt(i)) % 360;
+  return `hsl(${h} 40% 44%)`;
+}
+
+function msgAvatar(who) {
+  const label = String(who || '?').trim() || '?';
+  const ch = Array.from(label)[0].toUpperCase();
+  const n = el('span', 'avatar msg-avatar', ch);
+  n.title = label;
+  n.setAttribute('aria-hidden', 'true');
+  n.style.background = avatarColor(label);
+  return n;
+}
+
 function bubble(who, text, mine, opts) {
+  const row = el('div', mine ? 'row me' : 'row');
+  row.appendChild(msgAvatar(who));
   const n = el('div', mine ? 'msg me' : 'msg');
-  n.appendChild(el('span', 'meta', who));
 
   const body = el('div', 'body');
   // 智能体发来的按 Markdown 渲染（渲染器先转义再加标签）；自己说的原样显示
@@ -111,9 +130,12 @@ function bubble(who, text, mine, opts) {
 
   n.appendChild(body);
   n.dataset.text = String(text == null ? '' : text);
+  row.appendChild(n);
+  // 插入/锚点都由 `.row` 负责（`.msg` 已不是 chat 的直接子节点）
+  n.parentRow = row;
   // 翻旧历史要往顶上贴：`append:false` 只造节点，由调用方决定插在哪、要不要滚。
   if (!opts || opts.append !== false) {
-    chat.appendChild(n);
+    chat.appendChild(row);
     scrollDown();
   }
   return n;
@@ -663,9 +685,10 @@ function imDrawUnreadDivider(messages) {
   if (!hit) return;                       // 全是已读 ⇒ 没有分界
   const key = hit.msg_id || ('seq:' + hit.seq);
   const node = state.im.nodes.get(key);
-  if (!node || node.parentNode !== chat) return;
+  const item = node && (node.parentRow || node);
+  if (!item || item.parentNode !== chat) return;
   const div = el('div', 'unread-divider', '以下是新消息');
-  chat.insertBefore(div, node);
+  chat.insertBefore(div, item);
   state.im.divider = div;
 }
 
@@ -854,8 +877,10 @@ function imPrepend(m, tab, anchor) {
   if (key && state.im.seen.has(key)) return false;
   if (key) state.im.seen.add(key);
   const node = imMessageNode(m, tab, { append: false });
-  if (anchor && anchor.parentNode === chat) chat.insertBefore(node, anchor);
-  else chat.appendChild(node);
+  const item = node.parentRow || node;
+  const anchorItem = anchor && (anchor.parentRow || anchor);
+  if (anchorItem && anchorItem.parentNode === chat) chat.insertBefore(item, anchorItem);
+  else chat.appendChild(item);
   return true;
 }
 
@@ -1141,11 +1166,8 @@ form.addEventListener('submit', async (ev) => {
   }
   if (tab.kind === 'flute') return;
 
-  const mine = el('div', 'msg me');
-  mine.appendChild(el('span', 'meta', '我'));
-  mine.appendChild(document.createTextNode(text));
-  chat.appendChild(mine);
-  scrollDown();
+  const mine = bubble('我', text, true);
+  mine.dataset.mine = '1';
 
   input.value = '';
   autoGrow();
