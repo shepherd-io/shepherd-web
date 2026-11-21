@@ -138,6 +138,27 @@ button:hover { filter: brightness(1.08); }
 .msg.me { background: var(--bubble-me); }
 .msg .meta { display: block; font-size: 11px; color: var(--muted); margin-bottom: 2px; }
 
+/* ── 工具进度行（过程面 · 设计 §3.2）────────────────────
+   挂在最后一条气泡下方的一行灰字：`⏳ terminal · 3s`。
+   同一个 turn_id 只占一行（内容替换，不堆叠）；等宽字体让「在跑命令」一眼可读。 */
+.progress-line {
+  align-self: flex-start;
+  max-width: 100%;
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--muted) 10%, transparent);
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.6;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  animation: progressIn 0.16s ease-out;
+}
+.progress-line.err { color: var(--danger); }
+@keyframes progressIn { from { opacity: 0; transform: translateY(-2px); } to { opacity: 1; } }
+
 /* ── 表情回应（对齐飞书）───────────────────────────────
    桌面：hover 气泡右上角出「＋」，点开 6 个表情
    移动：长按 500ms 弹同一个面板（长按由 app.js 处理，避开文本选区）

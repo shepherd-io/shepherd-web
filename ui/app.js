@@ -340,6 +340,7 @@ function imFreshState() {
     degraded: false, // 已退回轮询
     typing: false,   // 对端正在思考
     reactions: new Map(), // key（msg_id / seq:x）→ [{emoji, count, mine}]
+    progress: null,       // 工具进度行（过程面）：{turnId, tool, node, startedAt, ...}
     nodes: new Map(),     // key → 气泡 DOM（表情更新只改这一条，不重绘列表）
     rxPending: new Map(), // `${key}\0${emoji}` → 在途请求数（SSE 回声不重复计数）
   };
@@ -356,6 +357,7 @@ function imCloseStream() {
 
 function imReset() {
   imCloseStream();
+  imProgressClear();          // 进度行的定时器 / 节点不能跟着旧会话留下
   state.im = imFreshState();
 }
 
@@ -597,6 +599,86 @@ function imApplyReactionEvent(evt) {
 }
 
 
+/* ── 工具进度行（过程面 · 设计 §3.2）────────────────────
+   一行灰字，挂在当前对话最后一条气泡下方：`⏳ terminal · 3s`。
+   同一个 turn_id 的多条进度**合并成一行替换内容**（绝不堆 10 行刷屏）；
+   每次替换至少隔 500ms（单条停留 ≥0.5s，不闪）。
+   清除时机：对端正式回复（message 事件）到达 / done / turn_id 变了 / 切会话。 */
+const IM_PROGRESS_MIN_MS = 500;
+const IM_PROGRESS_STALE_MS = 90000;   // 90 秒没有任何新进度 ⇒ 认为这一轮已结束
+
+function imProgressClear() {
+  const p = state.im && state.im.progress;
+  if (!p) return;
+  if (p.timer) { clearTimeout(p.timer); p.timer = null; }
+  if (p.tick) { clearInterval(p.tick); p.tick = null; }
+  if (p.node && p.node.parentNode) p.node.remove();
+  state.im.progress = null;
+}
+
+function imProgressLabel(p) {
+  const secs = Math.max(0, Math.round((Date.now() - p.startedAt) / 1000));
+  return `⏳ ${p.tool || '工具'} · ${secs}s`;
+}
+
+/* 只在用户本来就贴着底部时跟随 —— 往上翻历史的人不该被拽回来 */
+function imAtBottom() {
+  return chat.scrollHeight - chat.scrollTop - chat.clientHeight < 48;
+}
+
+function imProgressPaint() {
+  const p = state.im.progress;
+  if (!p || !p.node) return;
+  p.node.textContent = imProgressLabel(p);
+  p.lastPaint = Date.now();
+  if (imAtBottom()) chat.scrollTop = chat.scrollHeight;
+}
+
+function imProgressEvent(evt, tab) {
+  if (state.im.uid !== tab.uid) return;          // 旧会话的迟到帧
+  const turnId = String((evt && evt.turn_id) || '');
+  const tool = String((evt && evt.tool) || '').trim();
+  const state0 = evt && evt.state;
+
+  // turn 变了 = 新的一轮：上一轮的行必须整条消失（不叠影）
+  if (state.im.progress && turnId && state.im.progress.turnId && turnId !== state.im.progress.turnId) {
+    imProgressClear();
+  }
+  let p = state.im.progress;
+  const now = Date.now();
+
+  if (!p) {
+    p = state.im.progress = {
+      turnId, tool, node: null, startedAt: now, lastPaint: 0, timer: null, tick: null,
+    };
+    p.node = el('div', 'progress-line');
+    p.node.textContent = imProgressLabel(p);
+    chat.appendChild(p.node);              // 列表末尾 = 最后一条气泡下方
+    p.lastPaint = now;
+    if (imAtBottom()) scrollDown();
+    // 秒数自己走：不靠新事件也能看出「还在跑」
+    p.tick = setInterval(() => {
+      const cur = state.im.progress;
+      if (!cur || cur !== p) return;
+      if (Date.now() - cur.lastPaint > IM_PROGRESS_STALE_MS) { imProgressClear(); return; }
+      if (cur.node) cur.node.textContent = imProgressLabel(cur);
+    }, 1000);
+    return;
+  }
+
+  if (tool) p.tool = tool;
+  if (state0 === 'error') p.node.classList.add('err');
+  else p.node.classList.remove('err');
+
+  // 合并成一行：内容换了，行不换。节流到 500ms ⇒ 单条停留够久、不闪。
+  const wait = IM_PROGRESS_MIN_MS - (now - p.lastPaint);
+  if (wait <= 0) {
+    imProgressPaint();
+  } else if (!p.timer) {
+    p.timer = setTimeout(() => { p.timer = null; imProgressPaint(); }, wait);
+  }
+}
+
 /* 同一条消息只画一次：乐观插入、SSE 推送与轮询回包都靠 msg_id 去重 */
 function imAppend(m, tab) {
   const key = m.msg_id || ('seq:' + m.seq);
@@ -676,13 +758,20 @@ function imOnEvent(kind, ev, tab) {
   }
   if (kind === 'done') {
     state.im.typing = false;
+    imProgressClear();                 // 这一轮结束了：进度行不留残影
     imStatus(imBaseStatus(tab), !!tab.online);
+    return;
+  }
+  if (kind === 'agent_progress') {
+    // 过程面：一行灰字，不占消息、不进 seen（设计 §3.2）
+    imProgressEvent(evt, tab);
     return;
   }
   if (kind === 'message') {
     // 对端说话了 ⇒ 过程结束（typing 与 message 未必成对到达）
     if (evt.sender_uid && currentUser && evt.sender_uid !== currentUser.uid) {
       state.im.typing = false;
+      imProgressClear();               // 正式回复到了 ⇒ 进度行消失（不剩残影）
       imStatus(imBaseStatus(tab), !!tab.online);
     }
     imAppend(evt, tab);
@@ -734,6 +823,7 @@ async function imOpenStream(tab) {
   es.addEventListener('typing', (ev) => imOnEvent('typing', ev, tab));
   es.addEventListener('done', (ev) => imOnEvent('done', ev, tab));
   es.addEventListener('reaction', (ev) => imOnEvent('reaction', ev, tab));
+  es.addEventListener('agent_progress', (ev) => imOnEvent('agent_progress', ev, tab));
   es.addEventListener('error', (ev) => imOnEvent('error', ev, tab));
 }
 
