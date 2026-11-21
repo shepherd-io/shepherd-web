@@ -7,7 +7,7 @@
   <title>牧羊人 · Web</title>
   <!-- 先定主题再加载样式，避免首屏闪一下 -->
   <script src="ui/theme.js?v=7"></script>
-  <link rel="stylesheet" href="ui/base.css?v=8">
+  <link rel="stylesheet" href="ui/base.css?v=9">
   <link rel="stylesheet" href="ui/theme.css?v=7">
 </head>
 <body>
@@ -108,8 +108,14 @@
       <h2 id="chat-title">牧羊人</h2>
       <div id="chat" class="scroll"></div>
       <form id="say-form">
-        <textarea id="say-input" rows="1" enterkeyhint="send"
-                  placeholder="说点什么…" autocomplete="off" autocapitalize="off"></textarea>
+        <div class="say-field">
+          <textarea id="say-input" rows="1" enterkeyhint="enter"
+                    placeholder="说点什么…" autocomplete="off" autocapitalize="off"></textarea>
+          <div class="say-hint" id="say-hint">
+            <span class="hint-key">Enter 换行 · Ctrl+Enter 发送</span>
+            <span class="hint-touch">Enter 换行 · 点「发送」提交</span>
+          </div>
+        </div>
         <button id="say-send" type="submit">发送</button>
       </form>
     </section>
@@ -125,6 +131,6 @@
   </main>
 
   <script src="ui/md.js?v=7"></script>
-  <script src="ui/app.js?v=8"></script>
+  <script src="ui/app.js?v=9"></script>
 </body>
 </html>

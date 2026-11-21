@@ -590,18 +590,20 @@ function autoGrow() {
 if (input) {
   input.addEventListener('input', autoGrow);
   input.addEventListener('keydown', (ev) => {
-    // 回车发送，Shift+回车换行；中文输入法组字中不拦
-    if (ev.key === 'Enter' && !ev.shiftKey && !ev.isComposing) {
-      ev.preventDefault();
-      form.requestSubmit();
-    }
+    // 与飞书 / Slack / Discord 一致：Ctrl(⌘)+回车发送，回车 / Shift+回车都是换行。
+    // 回车换行完全交给浏览器默认行为，这里不拦；中文输入法组字中的回车更不拦。
+    if (ev.key !== 'Enter' || ev.isComposing) return;
+    if (!(ev.ctrlKey || ev.metaKey) || ev.altKey) return;
+    ev.preventDefault();
+    form.requestSubmit();
   });
 }
 
 form.addEventListener('submit', async (ev) => {
   ev.preventDefault();
-  const text = input.value.trim();
-  if (!text) return;
+  // 空判断与内容分离：只看是不是全空白，发送的是原文 —— 首尾换行也是正文，不裁
+  const text = input.value;
+  if (!text.trim()) return;
 
   const tab = state.tabs.find((t) => t.id === state.activeId);
   if (!tab) return;
