@@ -216,6 +216,7 @@ window.addEventListener('message', (ev) => {
 
 function stopLive() {
   if (state.es) { state.es.close(); state.es = null; }
+  imCloseStream();                       // IM 的 SSE 是另一条连接，切换页签必须一起关
   if (state.timer) { clearInterval(state.timer); state.timer = null; }
 }
 
@@ -323,13 +324,45 @@ function startFlute(tab) {
   state.timer = setInterval(tick, 2500);
 }
 
-/* ── 一对一会话（牧笛 IM）：历史 + 3 秒增量轮询 ───────── */
+/* ── 一对一会话（牧笛 IM）：历史 + SSE 事件流，SSE 不通退回 3 秒轮询 ── */
 
 const IM_POLL_MS = 3000;
-state.im = { uid: '', cid: '', seq: 0, seen: new Set() };
+
+function imFreshState() {
+  return {
+    uid: '',
+    cid: '',
+    seq: 0,
+    seen: new Set(),
+    es: null,        // 本条会话的 EventSource（切换会话必须关掉）
+    afterId: 0,      // 事件账本游标：断线补齐只认它，不认消息 seq
+    errors: 0,       // 连续 onerror 次数：≥2 判定这条路走不了 SSE
+    degraded: false, // 已退回轮询
+    typing: false,   // 对端正在思考
+  };
+}
+
+state.im = imFreshState();
+
+function imCloseStream() {
+  if (state.im.es) {
+    state.im.es.close();
+    state.im.es = null;
+  }
+}
 
 function imReset() {
-  state.im = { uid: '', cid: '', seq: 0, seen: new Set() };
+  imCloseStream();
+  state.im = imFreshState();
+}
+
+function imStatus(text, ok) {
+  modeBadge.textContent = text;
+  modeBadge.classList.toggle('ok', !!ok);
+}
+
+function imBaseStatus(tab) {
+  return tab.online ? '在线 · 实时' : '离线 · 消息会补达';
 }
 
 function imMessageNode(m, tab) {
@@ -337,7 +370,7 @@ function imMessageNode(m, tab) {
   return bubble(mine ? '我' : (m.sender_handle || tab.title), m.content || '', mine);
 }
 
-/* 同一条消息只画一次：乐观插入与轮询/回包靠 msg_id 去重 */
+/* 同一条消息只画一次：乐观插入、SSE 推送与轮询回包都靠 msg_id 去重 */
 function imAppend(m, tab) {
   const key = m.msg_id || ('seq:' + m.seq);
   if (key && state.im.seen.has(key)) return false;
@@ -352,20 +385,20 @@ async function imLoad(tab) {
   state.im.uid = tab.uid;
   if (tab.error || !tab.uid) {
     input.disabled = true;
-    modeBadge.textContent = '未绑定';
+    imStatus('未绑定', false);
     note(tab.error || '这个联系人没有牧笛 uid', true);
     return;
   }
   input.disabled = false;
   input.placeholder = PLACEHOLDER.im;
-  modeBadge.textContent = tab.online ? '在线' : '离线 · 消息会补达';
-  modeBadge.classList.toggle('ok', !!tab.online);
+  imStatus(imBaseStatus(tab), !!tab.online);
 
   try {
     const res = await fetch(`api/im/conversations/${encodeURIComponent(tab.uid)}?limit=80`);
     if (needLogin(res)) return;
     const data = await res.json();
     if (!data.ok) { note(data.error || '会话读取失败', true); return; }
+    if (state.im.uid !== tab.uid) return;          // 等回包期间已经切走了
     state.im.cid = data.conversation_id || '';
     state.im.seq = data.last_seq || 0;
     (data.messages || []).forEach((m) => imAppend(m, tab));
@@ -376,7 +409,103 @@ async function imLoad(tab) {
   scrollDown();
 }
 
+/* 事件游标：把这条会话已有的事件走一遍，只取最大 id（历史已由 imLoad 画过，
+   不再重复渲染）。取不到就回 0 —— 从头发一遍，靠 msg_id 去重兜住重复。 */
+async function imEventCursor(cid) {
+  let after = 0;
+  for (let page = 0; page < 20; page++) {          // 上限 1 万条事件
+    let data;
+    try {
+      const res = await fetch(
+        `api/im/events?conversation_id=${encodeURIComponent(cid)}&after_id=${after}&limit=500`
+      );
+      if (!res.ok) return 0;
+      data = await res.json();
+    } catch {
+      return 0;
+    }
+    if (!data.ok) return 0;
+    const events = data.events || [];
+    if (events.length) after = Number(events[events.length - 1].id) || after;
+    if (!data.has_more) return after;
+  }
+  return 0;
+}
+
+/* 一帧事件：kind 由上游的 `event:` 决定（message 是 EventSource 的默认类型） */
+function imOnEvent(kind, ev, tab) {
+  if (state.im.uid !== tab.uid) return;            // 旧会话的迟到帧，丢弃
+  const lastId = Number(ev.lastEventId);
+  if (Number.isFinite(lastId) && lastId > state.im.afterId) state.im.afterId = lastId;
+  if (!ev.data) return;                            // 连接层的 error 没有 data
+
+  let evt;
+  try { evt = JSON.parse(ev.data); } catch { return; }
+
+  if (kind === 'typing') {
+    state.im.typing = true;
+    imStatus('思考中…', false);
+    return;
+  }
+  if (kind === 'done') {
+    state.im.typing = false;
+    imStatus(imBaseStatus(tab), !!tab.online);
+    return;
+  }
+  if (kind === 'message') {
+    // 对端说话了 ⇒ 过程结束（typing 与 message 未必成对到达）
+    if (evt.sender_uid && currentUser && evt.sender_uid !== currentUser.uid) {
+      state.im.typing = false;
+      imStatus(imBaseStatus(tab), !!tab.online);
+    }
+    imAppend(evt, tab);
+    return;
+  }
+  if (kind === 'error') note(evt.error || evt.message || '牧笛报错', true);
+}
+
+async function imOpenStream(tab) {
+  imCloseStream();
+  state.im.errors = 0;
+  state.im.typing = false;
+  if (state.im.degraded || !state.im.cid || state.im.uid !== tab.uid) return;
+
+  state.im.afterId = await imEventCursor(state.im.cid);
+  if (state.im.degraded || !state.im.cid || state.im.uid !== tab.uid) return;
+
+  const es = new EventSource(
+    `api/im/stream?conversation_id=${encodeURIComponent(state.im.cid)}&after_id=${state.im.afterId}`
+  );
+  state.im.es = es;
+
+  es.onopen = () => {
+    state.im.errors = 0;
+    if (!state.im.typing) imStatus(imBaseStatus(tab), !!tab.online);
+  };
+
+  // 连续 2 次失败才降级：浏览器自己会先重连一次，一次抖动不该把 SSE 判死
+  es.onerror = () => {
+    state.im.errors += 1;
+    if (state.im.errors < 2) {
+      imStatus('重连中…', false);
+      return;
+    }
+    imCloseStream();
+    state.im.degraded = true;
+    state.im.typing = false;
+    imStatus(imBaseStatus(tab), !!tab.online);
+    note('实时连接不可用，已切回 3 秒同步');
+    imStartPolling(tab);
+  };
+
+  es.onmessage = (ev) => imOnEvent('message', ev, tab);
+  es.addEventListener('typing', (ev) => imOnEvent('typing', ev, tab));
+  es.addEventListener('done', (ev) => imOnEvent('done', ev, tab));
+  es.addEventListener('error', (ev) => imOnEvent('error', ev, tab));
+}
+
 async function imTick(tab) {
+  if (state.im.uid !== tab.uid) return;                // 旧会话的定时器
   if (!state.im.cid) return;                           // 会话要等第一条消息才建出来
   if (document.visibilityState !== 'visible') return;   // 页面不可见不轮询
   try {
@@ -390,10 +519,17 @@ async function imTick(tab) {
   } catch { /* 下一轮再试，不打扰用户 */ }
 }
 
-function startIm(tab) {
-  imLoad(tab);
+/* 轮询只在 SSE 降级后启用（两条通道同时跑 = 白花流量） */
+function imStartPolling(tab) {
+  if (state.timer) return;
   state.timer = setInterval(() => imTick(tab), IM_POLL_MS);
 }
+
+function startIm(tab) {
+  state.im.degraded = false;
+  imLoad(tab).then(() => imOpenStream(tab));
+}
+
 
 /* 发送：先乐观插入，再等回包；失败要说清楚（503 = 该账号未绑定牧笛身份） */
 async function sendIm(tab, text) {
@@ -425,6 +561,8 @@ async function sendIm(tab, text) {
     const msg = data.message || {};
     if (msg.msg_id) state.im.seen.add(msg.msg_id);
     if (typeof msg.seq === 'number' && msg.seq > state.im.seq) state.im.seq = msg.seq;
+    // 第一句消息才把会话建出来 ⇒ 这时才谈得上订阅事件流
+    if (!state.im.es && !state.im.degraded) imOpenStream(tab);
   } catch (err) {
     note(`发送失败：${err}`, true);
   }

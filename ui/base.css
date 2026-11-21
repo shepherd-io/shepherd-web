@@ -28,6 +28,10 @@ header {
 
 .badge {
   max-width: 44vw;
+  /* 状态条文字在「在线 · 实时 / 思考中… / 重连中…」之间切换 —— 给个最小宽度，
+     否则每次变化胶囊都变胖变瘦，标题跟着推来推去（设计纪律：状态条不跳动）。 */
+  min-width: 92px;
+  text-align: center;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
