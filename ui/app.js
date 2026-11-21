@@ -339,6 +339,9 @@ function imFreshState() {
     errors: 0,       // 连续 onerror 次数：≥2 判定这条路走不了 SSE
     degraded: false, // 已退回轮询
     typing: false,   // 对端正在思考
+    reactions: new Map(), // key（msg_id / seq:x）→ [{emoji, count, mine}]
+    nodes: new Map(),     // key → 气泡 DOM（表情更新只改这一条，不重绘列表）
+    rxPending: new Map(), // `${key}\0${emoji}` → 在途请求数（SSE 回声不重复计数）
   };
 }
 
@@ -367,8 +370,232 @@ function imBaseStatus(tab) {
 
 function imMessageNode(m, tab) {
   const mine = !!(m.sender_uid && currentUser && m.sender_uid === currentUser.uid);
-  return bubble(mine ? '我' : (m.sender_handle || tab.title), m.content || '', mine);
+  const node = bubble(mine ? '我' : (m.sender_handle || tab.title), m.content || '', mine);
+  const key = m.msg_id || (typeof m.seq === 'number' && m.seq > 0 ? 'seq:' + m.seq : '');
+  if (key) {
+    node.dataset.key = key;
+    // 接口认两种引用：客户端 ULID（msg_id）或数值行号（message_id）。
+    // 历史消息未必有 ULID ⇒ 退化到行号，避免发出 `/messages//reactions`。
+    node.dataset.msgId = m.msg_id || (m.message_id ? String(m.message_id) : '');
+    if (typeof m.seq === 'number') node.dataset.seq = String(m.seq);
+    state.im.nodes.set(key, node);
+    imBuildReactions(node, key);
+    imSetReactions(key, m.reactions);
+  }
+  return node;
 }
+
+/* ── 表情回应（对齐飞书，设计 §七）──────────────────────
+   桌面：hover 气泡右上角「＋」→ 6 个表情；移动：长按 500ms 弹同一面板。
+   计数与「我加过没有」以服务端聚合为真源，点击先乐观更新、回包覆盖。
+   SSE 的 reaction 事件只改这一条气泡（不重绘列表）。 */
+
+const IM_EMOJIS = ['👍', '❤️', '😂', '😮', '😢', '🎉'];
+const IM_LONG_PRESS_MS = 500;
+
+function imRxKey(m) {
+  return m.msg_id || (typeof m.seq === 'number' && m.seq > 0 ? 'seq:' + m.seq : '');
+}
+
+function imRxPendingKey(key, emoji) { return key + '\u0000' + emoji; }
+
+function imHasSelectionInside(node) {
+  const sel = window.getSelection && window.getSelection();
+  if (!sel || sel.isCollapsed || !sel.rangeCount) return false;
+  return node.contains(sel.getRangeAt(0).commonAncestorContainer);
+}
+
+function imClosePanels() {
+  chat.querySelectorAll('.msg.rx-open').forEach((n) => n.classList.remove('rx-open'));
+}
+
+function imBuildReactions(node, key) {
+  const bar = el('div', 'rx-bar');
+
+  const plus = el('button', 'rx-plus', '＋');
+  plus.type = 'button';
+  plus.title = '添加表情';
+  plus.setAttribute('aria-label', '添加表情');
+  plus.addEventListener('click', (ev) => {
+    ev.preventDefault();
+    ev.stopPropagation();
+    const open = node.classList.contains('rx-open');
+    imClosePanels();
+    if (!open) node.classList.add('rx-open');
+  });
+
+  const panel = el('div', 'rx-panel');
+  IM_EMOJIS.forEach((emoji) => {
+    const pick = el('button', 'rx-pick', emoji);
+    pick.type = 'button';
+    pick.addEventListener('click', (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      imToggleReaction(key, emoji);
+      imClosePanels();
+    });
+    panel.appendChild(pick);
+  });
+
+  bar.appendChild(plus);
+  bar.appendChild(panel);
+  node.appendChild(bar);
+
+  // 长按弹面板（移动端主路径）。长按落在文本选区里就不弹 —— 想选中复制时不误触。
+  let timer = null;
+  let startX = 0;
+  let startY = 0;
+  const cancel = () => { if (timer) { clearTimeout(timer); timer = null; } };
+  node.addEventListener('pointerdown', (ev) => {
+    if (ev.pointerType === 'mouse' && ev.button !== 0) return;
+    startX = ev.clientX;
+    startY = ev.clientY;
+    cancel();
+    timer = setTimeout(() => {
+      timer = null;
+      if (imHasSelectionInside(node)) return;
+      imClosePanels();
+      node.classList.add('rx-open');
+    }, IM_LONG_PRESS_MS);
+  });
+  node.addEventListener('pointerup', cancel);
+  node.addEventListener('pointercancel', cancel);
+  node.addEventListener('pointerleave', cancel);
+  node.addEventListener('pointermove', (ev) => {
+    if (Math.abs(ev.clientX - startX) > 8 || Math.abs(ev.clientY - startY) > 8) cancel();
+  });
+}
+
+/* 点空白处收起面板（点另一条消息由它自己的 click 负责） */
+document.addEventListener('pointerdown', (ev) => {
+  if (ev.target && ev.target.closest && ev.target.closest('.msg')) return;
+  imClosePanels();
+}, true);
+
+function imSetReactions(key, items) {
+  if (!key) return;
+  const list = Array.isArray(items)
+    ? items.map((it) => ({
+      emoji: String((it && it.emoji) || ''),
+      count: Number((it && it.count) || 0) || 0,
+      mine: !!(it && it.mine),
+      system: !!(it && it.system),
+    })).filter((it) => it.emoji && it.count > 0)
+    : [];
+  state.im.reactions.set(key, list);
+  imPaintReactions(key);
+}
+
+function imPaintReactions(key) {
+  const node = state.im.nodes.get(key);
+  if (!node) return;
+  const items = state.im.reactions.get(key) || [];
+  let list = node.querySelector('.rx-list');
+  if (!items.length) {
+    if (list) list.remove();
+    return;
+  }
+  if (!list) {
+    list = el('div', 'rx-list');
+    node.appendChild(list);
+  }
+  list.innerHTML = '';
+  items.forEach((it) => {
+    const chip = el('button', 'rx-chip' + (it.mine ? ' mine' : '') + (it.system ? ' system' : ''));
+    chip.type = 'button';
+    chip.appendChild(document.createTextNode(it.emoji));
+    if (it.count > 1) chip.appendChild(el('span', 'n', String(it.count)));
+    chip.title = it.mine ? '你加的，点一下取消' : (it.system ? '已送达（服务端回执）' : '点一下加上');
+    chip.addEventListener('click', (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      imToggleReaction(key, it.emoji);
+    });
+    list.appendChild(chip);
+  });
+}
+
+function imToggleReaction(key, emoji, want) {
+  const node = state.im.nodes.get(key);
+  const ref = node && node.dataset.msgId;
+  if (!ref) {
+    note('这条消息还没落库，暂时不能加表情', true);
+    return;
+  }
+  const items = state.im.reactions.get(key) || [];
+  const cur = items.find((it) => it.emoji === emoji);
+  const next = typeof want === 'boolean' ? want : !(cur && cur.mine);
+  if (next === !!(cur && cur.mine)) return;          // 已经是目标状态
+
+  // 乐观更新：先让手感对，回包再把服务端聚合覆盖回来
+  const optimistic = items.map((it) => Object.assign({}, it));
+  const hit = optimistic.find((it) => it.emoji === emoji);
+  if (next) {
+    if (hit) { hit.count += 1; hit.mine = true; }
+    else optimistic.push({ emoji, count: 1, mine: true, system: false });
+  } else if (hit) {
+    hit.count -= 1;
+    hit.mine = false;
+    if (hit.count <= 0) optimistic.splice(optimistic.indexOf(hit), 1);
+  }
+  state.im.reactions.set(key, optimistic);
+  imPaintReactions(key);
+
+  const pkey = imRxPendingKey(key, emoji);
+  state.im.rxPending.set(pkey, (state.im.rxPending.get(pkey) || 0) + 1);
+  const base = `api/im/messages/${encodeURIComponent(ref)}/reactions`;
+  const url = next ? base : `${base}/${encodeURIComponent(emoji)}`;
+  const opts = next
+    ? {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-csrf-token': csrfToken() },
+      body: JSON.stringify({ emoji }),
+    }
+    : { method: 'DELETE', headers: { 'x-csrf-token': csrfToken() } };
+
+  fetch(url, opts)
+    .then(async (res) => {
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      imSetReactions(key, data.reactions || []);     // 服务端聚合 = 真源
+    })
+    .catch((err) => {
+      imSetReactions(key, items);                    // 回滚到点之前的账
+      note(`表情没加上：${err.message || err}`, true);
+    })
+    .finally(() => {
+      const left = (state.im.rxPending.get(pkey) || 1) - 1;
+      if (left > 0) state.im.rxPending.set(pkey, left);
+      else state.im.rxPending.delete(pkey);
+    });
+}
+
+/* SSR 帧：只改这一条气泡的聚合，不重绘列表 */
+function imApplyReactionEvent(evt) {
+  const key = imRxKey(evt || {});
+  const emoji = String((evt && evt.emoji) || '');
+  if (!key || !emoji) return;
+  const source = String((evt && evt.source) || 'user');
+  // 自己刚点的：乐观更新已在页面上，回包会给真源 ⇒ 回声不重复计数
+  if (source === 'user' && state.im.rxPending.has(imRxPendingKey(key, emoji))) return;
+
+  const items = (state.im.reactions.get(key) || []).map((it) => Object.assign({}, it));
+  const hit = items.find((it) => it.emoji === emoji);
+  if (evt.action === 'add') {
+    if (hit) {
+      hit.count += 1;
+      if (source === 'system') hit.system = true;
+    } else {
+      items.push({ emoji, count: 1, mine: false, system: source === 'system' });
+    }
+  } else if (hit) {
+    hit.count -= 1;
+    if (source === 'system') hit.system = false;
+    if (hit.count <= 0) items.splice(items.indexOf(hit), 1);
+  }
+  imSetReactions(key, items);
+}
+
 
 /* 同一条消息只画一次：乐观插入、SSE 推送与轮询回包都靠 msg_id 去重 */
 function imAppend(m, tab) {
@@ -461,6 +688,11 @@ function imOnEvent(kind, ev, tab) {
     imAppend(evt, tab);
     return;
   }
+  if (kind === 'reaction') {
+    // 表情只有这一条气泡要改 ⇒ 局部更新，不重绘列表（设计 §7.6）
+    imApplyReactionEvent(evt);
+    return;
+  }
   if (kind === 'error') note(evt.error || evt.message || '牧笛报错', true);
 }
 
@@ -501,6 +733,7 @@ async function imOpenStream(tab) {
   es.onmessage = (ev) => imOnEvent('message', ev, tab);
   es.addEventListener('typing', (ev) => imOnEvent('typing', ev, tab));
   es.addEventListener('done', (ev) => imOnEvent('done', ev, tab));
+  es.addEventListener('reaction', (ev) => imOnEvent('reaction', ev, tab));
   es.addEventListener('error', (ev) => imOnEvent('error', ev, tab));
 }
 
@@ -515,7 +748,15 @@ async function imTick(tab) {
     if (needLogin(res)) return;
     const data = await res.json();
     if (!data.ok) return;
-    (data.messages || []).forEach((m) => imAppend(m, tab));
+    (data.messages || []).forEach((m) => {
+      // 已画过的消息也要同步表情（轮询是 SSE 降级后的唯一通道）
+      const key = imRxKey(m);
+      if (key && state.im.seen.has(key)) {
+        if (m.reactions) imSetReactions(key, m.reactions);
+        return;
+      }
+      imAppend(m, tab);
+    });
   } catch { /* 下一轮再试，不打扰用户 */ }
 }
 
