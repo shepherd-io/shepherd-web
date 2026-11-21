@@ -100,7 +100,7 @@ function note(text, isError) {
   scrollDown();
 }
 
-function bubble(who, text, mine) {
+function bubble(who, text, mine, opts) {
   const n = el('div', mine ? 'msg me' : 'msg');
   n.appendChild(el('span', 'meta', who));
 
@@ -111,8 +111,11 @@ function bubble(who, text, mine) {
 
   n.appendChild(body);
   n.dataset.text = String(text == null ? '' : text);
-  chat.appendChild(n);
-  scrollDown();
+  // 翻旧历史要往顶上贴：`append:false` 只造节点，由调用方决定插在哪、要不要滚。
+  if (!opts || opts.append !== false) {
+    chat.appendChild(n);
+    scrollDown();
+  }
   return n;
 }
 
@@ -343,6 +346,15 @@ function imFreshState() {
     progress: null,       // 工具进度行（过程面）：{turnId, tool, node, startedAt, ...}
     nodes: new Map(),     // key → 气泡 DOM（表情更新只改这一条，不重绘列表）
     rxPending: new Map(), // `${key}\0${emoji}` → 在途请求数（SSE 回声不重复计数）
+    // ── 消息窗口（设计 §14）─────────────────────────────
+    lastRead: 0,      // 服务端的已读游标（read_seq）：未读分隔线以它为界
+    hasMore: false,   // 还有更旧的 ⇒ 滚到顶自动翻页
+    oldest: 0,        // 已渲染的最旧 seq ⇒ 翻旧游标的取值
+    loadingOlder: false,
+    booting: false,   // 首屏正在铺：这期间的滚动/追加都不算「新消息」
+    newCount: 0,      // 不在底部时攒下的新消息条数（右下角按钮）
+    readSeqInFlight: 0,
+    divider: null,    // 未读分隔线节点（一条会话只插一条）
   };
 }
 
@@ -358,6 +370,7 @@ function imCloseStream() {
 function imReset() {
   imCloseStream();
   imProgressClear();          // 进度行的定时器 / 节点不能跟着旧会话留下
+  imClearNewBadge();          // 切换会话清空未读计数（设计 §14）
   state.im = imFreshState();
 }
 
@@ -370,9 +383,9 @@ function imBaseStatus(tab) {
   return tab.online ? '在线 · 实时' : '离线 · 消息会补达';
 }
 
-function imMessageNode(m, tab) {
+function imMessageNode(m, tab, opts) {
   const mine = !!(m.sender_uid && currentUser && m.sender_uid === currentUser.uid);
-  const node = bubble(mine ? '我' : (m.sender_handle || tab.title), m.content || '', mine);
+  const node = bubble(mine ? '我' : (m.sender_handle || tab.title), m.content || '', mine, opts);
   const key = m.msg_id || (typeof m.seq === 'number' && m.seq > 0 ? 'seq:' + m.seq : '');
   if (key) {
     node.dataset.key = key;
@@ -623,7 +636,137 @@ function imProgressLabel(p) {
 
 /* 只在用户本来就贴着底部时跟随 —— 往上翻历史的人不该被拽回来 */
 function imAtBottom() {
-  return chat.scrollHeight - chat.scrollTop - chat.clientHeight < 48;
+  return chat.scrollHeight - chat.scrollTop - chat.clientHeight < IM_BOTTOM_SLACK;
+}
+
+/* ── 消息窗口（设计 §14：首屏 20 + 上滑加载 + 未读分隔线）───────
+   三条判据都在这一层：贴不贴底（决定跟不跟随 / 报不报已读）、
+   滚到没滚到顶（决定翻不翻旧页）、以及「这条 seq 读过没有」（决定分隔线画在哪）。 */
+
+const IM_PAGE_SIZE = 20;      // 一屏 20 条：打开即到底，翻旧一次再 20 条
+const IM_TOP_TRIGGER = 40;    // scrollTop 低于它就认为「滚到顶了」
+const IM_BOTTOM_SLACK = 60;   // 距底 < 60px 算「停在底部」（报已读的判据）
+
+function imActiveTab() {
+  return state.tabs.find((t) => t.id === state.activeId) || null;
+}
+
+/* 未读分隔线：「以下是新消息」。只画一条，且只在服务端有已读游标时画 ——
+   lastRead=0 表示这条会话从没读过，画在顶上没有任何信息量。 */
+function imDrawUnreadDivider(messages) {
+  imClearDivider();
+  const lastRead = Number(state.im.lastRead) || 0;
+  if (lastRead <= 0) return;
+  const hit = (messages || []).find(
+    (m) => typeof m.seq === 'number' && m.seq > lastRead
+  );
+  if (!hit) return;                       // 全是已读 ⇒ 没有分界
+  const key = hit.msg_id || ('seq:' + hit.seq);
+  const node = state.im.nodes.get(key);
+  if (!node || node.parentNode !== chat) return;
+  const div = el('div', 'unread-divider', '以下是新消息');
+  chat.insertBefore(div, node);
+  state.im.divider = div;
+}
+
+function imClearDivider() {
+  const div = state.im && state.im.divider;
+  if (div && div.parentNode) div.parentNode.removeChild(div);
+  if (state.im) state.im.divider = null;
+}
+
+/* 右下角「N 条新消息 ↓」：不在底部时来新消息只攒数，不抢滚动位置 */
+function imBadgeNode() {
+  let node = document.getElementById('im-new-jump');
+  if (!node) {
+    node = el('button', 'new-jump');
+    node.id = 'im-new-jump';
+    node.type = 'button';
+    node.hidden = true;
+    node.addEventListener('click', () => {
+      scrollDown();
+      imClearNewBadge();
+      imMarkRead(imActiveTab());
+    });
+    const host = document.getElementById('col-chat') || document.body;
+    host.appendChild(node);
+  }
+  return node;
+}
+
+function imBumpNew(count) {
+  const im = state.im;
+  if (!im || !im.cid) return;
+  im.newCount = (im.newCount || 0) + (count || 1);
+  const node = imBadgeNode();
+  node.textContent = `${im.newCount} 条新消息 ↓`;
+  node.hidden = false;
+}
+
+function imClearNewBadge() {
+  if (state.im) state.im.newCount = 0;
+  const node = document.getElementById('im-new-jump');
+  if (node) node.hidden = true;
+}
+
+/* 停在底部 ⇒ 上报已读（只升不降；服务端也做 max()）。
+   不在底部就报：滚到中途看一眼不算「读完了」。 */
+async function imMarkRead(tab) {
+  const im = state.im;
+  if (!im || !im.cid) return;
+  if (!tab || tab.uid !== im.uid) return;
+  if (!imAtBottom()) return;
+  const seq = Number(im.seq) || 0;
+  if (seq <= 0 || seq <= (Number(im.lastRead) || 0)) return;
+  if (im.readSeqInFlight === seq) return;      // 同一条只发一次
+  im.readSeqInFlight = seq;
+  try {
+    const res = await fetch('api/im/receipts', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-csrf-token': csrfToken() },
+      body: JSON.stringify({ conversation_id: im.cid, seq }),
+    });
+    if (needLogin(res)) return;
+    const data = await res.json().catch(() => ({}));
+    // 分隔线**不**在这里抹掉：它是「这次进来时的新旧分界」，看完立刻消失等于没画。
+    // 下次进来服务端已给新的 read_seq，自然就不插了。
+    if (res.ok && data.ok) im.lastRead = Math.max(Number(im.lastRead) || 0, seq);
+  } catch { /* 下次滚动再报，不打扰用户 */ } finally {
+    if (im.readSeqInFlight === seq) im.readSeqInFlight = 0;
+  }
+}
+
+/* 上滑翻旧：取 before_seq 之前的一页，插到列表顶上并**保持视口** */
+async function imLoadOlder(tab) {
+  const im = state.im;
+  if (!im || !im.cid || !im.hasMore || im.loadingOlder || im.booting) return;
+  if (!tab || tab.uid !== im.uid) return;
+  const oldest = Number(im.oldest) || 0;
+  if (oldest <= 0) { im.hasMore = false; return; }
+  im.loadingOlder = true;
+  const prevHeight = chat.scrollHeight;
+  const prevTop = chat.scrollTop;
+  try {
+    const res = await fetch(
+      `api/im/messages?conversation_id=${encodeURIComponent(im.cid)}`
+      + `&before_seq=${oldest}&limit=${IM_PAGE_SIZE}`
+    );
+    if (needLogin(res)) return;
+    const data = await res.json();
+    if (!data.ok) return;
+    if (state.im !== im || im.uid !== tab.uid) return;   // 等回包期间切走了
+    const older = data.messages || [];
+    if (older.length) {
+      const anchor = chat.firstElementChild;            // 插在现有内容之前
+      older.forEach((m) => imPrepend(m, tab, anchor));
+      im.oldest = Number(older[0].seq) || oldest;
+      // 视口不跳：内容在**上面**长高了，把差值补进 scrollTop
+      chat.scrollTop = chat.scrollHeight - prevHeight + prevTop;
+    }
+    im.hasMore = !!data.has_more && older.length > 0;
+  } catch { /* 下一次滚到顶再试 */ } finally {
+    im.loadingOlder = false;
+  }
 }
 
 function imProgressPaint() {
@@ -679,13 +822,40 @@ function imProgressEvent(evt, tab) {
   }
 }
 
-/* 同一条消息只画一次：乐观插入、SSE 推送与轮询回包都靠 msg_id 去重 */
-function imAppend(m, tab) {
+/* 同一条消息只画一次：乐观插入、SSE 推送与轮询回包都靠 msg_id 去重。
+   `opts.quiet` = 首屏铺历史时用：不抢滚动、不算新消息。 */
+function imAppend(m, tab, opts) {
+  const quiet = !!(opts && opts.quiet);
   const key = m.msg_id || ('seq:' + m.seq);
   if (key && state.im.seen.has(key)) return false;
   if (key) state.im.seen.add(key);
   if (typeof m.seq === 'number' && m.seq > state.im.seq) state.im.seq = m.seq;
+  const wasBottom = imAtBottom();
+  const prevTop = chat.scrollTop;
   imMessageNode(m, tab);
+  const mine = !!(m.sender_uid && currentUser && m.sender_uid === currentUser.uid);
+  if (quiet || state.im.booting) return true;
+  if (wasBottom) {
+    // 人就在底部：跟着走，并顺手把已读推进到这条
+    scrollDown();
+    imClearNewBadge();
+    imMarkRead(tab);
+  } else if (!mine) {
+    // 正在往上翻：不拽人。位置还原 + 右下角攒数（设计 §14）
+    chat.scrollTop = prevTop;
+    imBumpNew(1);
+  }
+  return true;
+}
+
+/* 翻旧的一页：插到 `anchor` 之前（页内本来就是升序） */
+function imPrepend(m, tab, anchor) {
+  const key = m.msg_id || ('seq:' + m.seq);
+  if (key && state.im.seen.has(key)) return false;
+  if (key) state.im.seen.add(key);
+  const node = imMessageNode(m, tab, { append: false });
+  if (anchor && anchor.parentNode === chat) chat.insertBefore(node, anchor);
+  else chat.appendChild(node);
   return true;
 }
 
@@ -702,20 +872,32 @@ async function imLoad(tab) {
   input.placeholder = PLACEHOLDER.im;
   imStatus(imBaseStatus(tab), !!tab.online);
 
+  const im = state.im;
+  im.booting = true;
   try {
-    const res = await fetch(`api/im/conversations/${encodeURIComponent(tab.uid)}?limit=80`);
+    const res = await fetch(
+      `api/im/conversations/${encodeURIComponent(tab.uid)}?limit=${IM_PAGE_SIZE}`
+    );
     if (needLogin(res)) return;
     const data = await res.json();
     if (!data.ok) { note(data.error || '会话读取失败', true); return; }
-    if (state.im.uid !== tab.uid) return;          // 等回包期间已经切走了
-    state.im.cid = data.conversation_id || '';
-    state.im.seq = data.last_seq || 0;
-    (data.messages || []).forEach((m) => imAppend(m, tab));
-    if (!(data.messages || []).length) note('还没有消息，说第一句吧');
+    if (state.im !== im || im.uid !== tab.uid) return;   // 等回包期间已经切走了
+    im.cid = data.conversation_id || '';
+    im.seq = data.last_seq || 0;
+    im.lastRead = Math.max(0, Number(data.last_read_seq) || 0);
+    im.hasMore = !!data.has_more;
+    const list = data.messages || [];
+    list.forEach((m) => imAppend(m, tab, { quiet: true }));
+    im.oldest = list.length ? (Number(list[0].seq) || 0) : 0;
+    if (!list.length) note('还没有消息，说第一句吧');
+    else imDrawUnreadDivider(list);          // 未读分界：只在这次进来时画一条
   } catch (err) {
     note(`会话读取失败：${err}`, true);
+  } finally {
+    if (state.im === im) im.booting = false;
   }
   scrollDown();
+  imMarkRead(tab);                           // 落在底部 ⇒ 报已读（服务端只升不降）
 }
 
 /* 事件游标：把这条会话已有的事件走一遍，只取最大 id（历史已由 imLoad 画过，
@@ -860,6 +1042,19 @@ function startIm(tab) {
   state.im.degraded = false;
   imLoad(tab).then(() => imOpenStream(tab));
 }
+
+/* 滚动即判据（设计 §14）：滚到顶 ⇒ 翻旧一页；贴到底 ⇒ 报已读 + 收起「N 条新消息」 */
+chat.addEventListener('scroll', () => {
+  const tab = imActiveTab();
+  if (!tab || tab.kind !== 'im') return;
+  const im = state.im;
+  if (!im || im.uid !== tab.uid || !im.cid) return;
+  if (chat.scrollTop < IM_TOP_TRIGGER) imLoadOlder(tab);
+  if (imAtBottom()) {
+    imClearNewBadge();
+    imMarkRead(tab);
+  }
+});
 
 
 /* 发送：先乐观插入，再等回包；失败要说清楚（503 = 该账号未绑定牧笛身份） */
