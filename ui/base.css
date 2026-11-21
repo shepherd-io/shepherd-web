@@ -57,6 +57,7 @@ main {
   flex-direction: column;
   background: var(--panel);
   min-height: 0;
+  min-width: 0;            /* grid/flex 子项默认 min-width:auto ⇒ 长内容会把列撑宽 */
   height: 100%;
 }
 
@@ -394,7 +395,9 @@ button:hover { filter: brightness(1.08); }
   .only-mobile { display: inline-flex; align-items: center; }
 
   main.shell {
-    grid-template-columns: 1fr;
+    /* minmax(0,1fr) 而不是 1fr：`1fr` 的最小值是 auto，手机上一行长内容
+       能把整列顶出屏幕（顶栏看着正常，列表/消息却溢出，就是这个原因）。 */
+    grid-template-columns: minmax(0, 1fr);
     grid-template-rows: auto minmax(0, 1fr);
     background: var(--panel);
   }
@@ -406,6 +409,8 @@ button:hover { filter: brightness(1.08); }
     overflow-x: auto;
     gap: 6px;
     padding: 8px 10px;
+    max-width: 100%;          /* 横滑只发生在这一条，不许把整列撑宽 */
+    min-width: 0;
     scrollbar-width: none;
     -webkit-overflow-scrolling: touch;
   }
@@ -847,6 +852,8 @@ textarea:focus-visible {
 
 /* 宽度兜底：任何一处溢出都不该让手机横向滚动 */
 html, body { max-width: 100%; }
-.msg { min-width: 0; }
+.msg { min-width: 0; max-width: 100%; }
 .msg .body { overflow-wrap: anywhere; }
+.msg .body > * { max-width: 100%; }        /* 内联图/引用块不许比气泡宽 */
+.tab, .tab-title, .tab-last { min-width: 0; }
 .msg .body pre { max-width: 100%; }
