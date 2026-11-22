@@ -857,3 +857,200 @@ html, body { max-width: 100%; }
 .msg .body > * { max-width: 100%; }        /* 内联图/引用块不许比气泡宽 */
 .tab, .tab-title, .tab-last { min-width: 0; }
 .msg .body pre { max-width: 100%; }
+
+/* ── 附件（设计方案 §6 · 交互对齐飞书）────────────────────
+   A. 入口：📎 按钮 / 粘贴截图 / 拖拽入框
+   B. 待发区：输入框上方一行 chip（可换行，不撑破输入区）
+   C. 气泡：图片内联，其它文件一张卡片 */
+
+/* A. 📎：触摸目标 ≥40px，图标居中，不自带按钮底色（跟输入区同色系） */
+.attach-btn {
+  flex: 0 0 auto;
+  min-width: 40px;
+  min-height: 40px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 17px;
+  line-height: 1;
+  background: transparent;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  color: var(--fg);
+}
+.attach-btn:hover { background: var(--hover); }
+
+/* A. 拖拽蒙层：盖在聊天区上，`pointer-events: none` 让 drag/drop 仍落在聊天区本身 */
+.drop-overlay {
+  position: absolute;
+  inset: 6px;
+  z-index: 30;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 2px dashed var(--accent);
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--panel) 82%, transparent);
+  color: var(--fg);
+  font-size: 14px;
+  pointer-events: none;
+}
+.drop-overlay span {
+  padding: 8px 14px;
+  border-radius: 999px;
+  background: var(--accent);
+  color: var(--accent-fg);
+}
+
+/* B. 待发区：一行 chip，超宽自动换行（手机上不许把输入区撑爆） */
+.pending { display: flex; flex-direction: column; gap: 4px; min-width: 0; max-width: 100%; }
+.pending[hidden], .drop-overlay[hidden] { display: none; }
+.pending-row { display: flex; flex-wrap: wrap; gap: 6px; min-width: 0; max-width: 100%; }
+.pending-hint { font-size: 11.5px; color: var(--muted); }
+
+.att-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  min-width: 0;
+  padding: 4px 6px 4px 8px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--muted) 7%, transparent);
+  color: var(--fg);
+  font-size: 12px;
+  line-height: 1.25;
+}
+.att-chip .att-ico { flex: 0 0 auto; font-size: 12.5px; line-height: 1; }
+.att-chip .att-name {
+  min-width: 0;
+  max-width: 12em;               /* 超长文件名省略，不把 chip 拉成一条 */
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.att-chip .att-size,
+.att-chip .att-pct {
+  flex: 0 0 auto;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.att-chip .att-pct:empty { display: none; }
+
+/* 上传中：细进度条；失败：整条变红，点一下重试 */
+.att-chip .att-bar {
+  display: none;
+  flex: 0 0 40px;
+  height: 4px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--muted) 26%, transparent);
+  overflow: hidden;
+}
+.att-chip[data-status="uploading"] .att-bar { display: inline-block; }
+.att-chip .att-bar i {
+  display: block;
+  height: 100%;
+  width: 0;
+  border-radius: 999px;
+  background: var(--accent);
+  transition: width .18s linear;
+}
+.att-chip[data-status="failed"] {
+  border-color: var(--danger);
+  color: var(--danger);
+  cursor: pointer;
+}
+.att-chip[data-status="failed"] .att-size,
+.att-chip[data-status="failed"] .att-pct { color: inherit; }
+
+.att-chip .att-x {
+  flex: 0 0 auto;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: inherit;
+  font-size: 11px;
+  line-height: 1;
+  cursor: pointer;
+}
+.att-chip .att-x:hover { background: color-mix(in srgb, var(--danger) 16%, transparent); }
+
+#say-send:disabled { opacity: .5; cursor: not-allowed; filter: none; }
+
+/* C. 气泡里的附件：先附件、后文字 */
+.att-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-width: 100%;
+  white-space: normal;            /* .msg 是 pre-wrap：附件块里不要那份空白语义 */
+}
+.att-box + .body { margin-top: 7px; }
+
+.att-img { display: block; max-width: 100%; line-height: 0; }
+/* 图还没到（或正在取）：给一块同形状的占位，别让气泡先塌成一条线 */
+.att-img.is-loading {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 180px;
+  min-height: 96px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--muted) 12%, transparent);
+  line-height: 1.4;
+}
+.att-img.is-loading::after {
+  content: "图片加载中…";
+  font-size: 12px;
+  color: var(--muted);
+}
+.att-img img {
+  display: block;
+  max-width: 100%;
+  max-height: 320px;
+  border-radius: 8px;
+  object-fit: contain;
+  background: color-mix(in srgb, var(--muted) 12%, transparent);
+}
+
+.att-file {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 100%;
+  min-width: 0;
+  padding: 7px 9px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--panel) 70%, transparent);
+  color: var(--fg);
+  font-size: 13px;
+  text-decoration: none;
+}
+.att-file:hover { background: var(--hover); }
+.att-file .att-ico { flex: 0 0 auto; font-size: 16px; line-height: 1; }
+.att-file .att-info { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.att-file .att-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.att-file .att-sub { font-size: 11.5px; color: var(--muted); }
+.att-file.broken { border-style: dashed; }
+
+@media (max-width: 900px) {
+  .attach-btn { min-width: 42px; min-height: 42px; }
+  .att-chip .att-name { max-width: 8.5em; }
+  .att-chip .att-x { width: 24px; height: 24px; font-size: 12px; }
+  .att-img img { max-height: 260px; }
+}
+

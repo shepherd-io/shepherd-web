@@ -39,6 +39,8 @@ function enterList() {
   topTitle.hidden = true;
   if (panelColEl) panelColEl.classList.remove('open');
   chat.innerHTML = '';
+  attReset();                        // 回列表 = 没有会话了，待发附件不留在内存里
+  attSetEnabled(false);
   stopLive();
   modeBadge.textContent = '';
   modeBadge.hidden = true;
@@ -123,12 +125,23 @@ function bubble(who, text, mine, opts) {
   row.appendChild(msgAvatar(who));
   const n = el('div', mine ? 'msg me' : 'msg');
 
-  const body = el('div', 'body');
-  // 智能体发来的按 Markdown 渲染（渲染器先转义再加标签）；自己说的原样显示
-  if (!mine && window.ShellMD) body.innerHTML = window.ShellMD.render(text);
-  else body.textContent = text;
+  // 附件（设计方案 §6.3）：先附件、后文字，与飞书同序。
+  // 老数据没有 meta.attachments ⇒ 这一段整块跳过，气泡结构一字不差。
+  const atts = attListOf(opts && opts.attachments);
+  if (atts.length) n.appendChild(attBubbleNode(atts));
 
-  n.appendChild(body);
+  // 纯附件消息的 content 只是占位（`[图片] a.png`）：图已经在气泡里了，
+  // 再把占位文案当正文显示一行，等于同一件事说两遍。
+  const hideText = atts.length > 0
+    && (!String(text == null ? '' : text).trim() || attIsPlaceholderText(text, atts));
+  if (!hideText) {
+    const body = el('div', 'body');
+    // 智能体发来的按 Markdown 渲染（渲染器先转义再加标签）；自己说的原样显示
+    if (!mine && window.ShellMD) body.innerHTML = window.ShellMD.render(text);
+    else body.textContent = text;
+    n.appendChild(body);
+  }
+
   n.dataset.text = String(text == null ? '' : text);
   row.appendChild(n);
   // 插入/锚点都由 `.row` 负责（`.msg` 已不是 chat 的直接子节点）
@@ -212,6 +225,11 @@ function activate(id) {
   chat.innerHTML = '';
   state.lastStory = null;
   pushContext();
+
+  // 附件跟着会话走：换会话清空待发区（把 A 的附件发到 B 是错的），
+  // 并只在牧笛 IM 会话里放 📎（其它通道的上行接口不带文件）
+  attReset();
+  attSetEnabled(tab.kind === 'im' && !tab.error);
 
   enterChat(tab);
 
@@ -407,7 +425,15 @@ function imBaseStatus(tab) {
 
 function imMessageNode(m, tab, opts) {
   const mine = !!(m.sender_uid && currentUser && m.sender_uid === currentUser.uid);
-  const node = bubble(mine ? '我' : (m.sender_handle || tab.title), m.content || '', mine, opts);
+  // 附件（设计方案 §6.3）：服务端已经把 meta.attachments 白名单过一遍；
+  // 老消息没有 meta ⇒ 空表 ⇒ 与改造前的纯文字渲染完全一致
+  const atts = attListOf(m && m.meta && m.meta.attachments);
+  const node = bubble(
+    mine ? '我' : (m.sender_handle || tab.title),
+    m.content || '',
+    mine,
+    Object.assign({}, opts || {}, atts.length ? { attachments: atts } : null)
+  );
   const key = m.msg_id || (typeof m.seq === 'number' && m.seq > 0 ? 'seq:' + m.seq : '');
   if (key) {
     node.dataset.key = key;
@@ -1082,29 +1108,468 @@ chat.addEventListener('scroll', () => {
 });
 
 
-/* 发送：先乐观插入，再等回包；失败要说清楚（503 = 该账号未绑定牧笛身份） */
-async function sendIm(tab, text) {
+/* ── 附件：📎 选择 / 粘贴 / 拖拽 → 待发 chip → 上传 → 随消息发出 ─────
+   设计：设计部《牧笛网页端-附件能力设计方案》§6（交互对齐飞书）
+
+   · **选中就上传**，不等按发送：chip 里直接看进度；失败点 chip 重试，不必重选文件
+   · 有附件仍在上传 / 上传失败 ⇒ 发送键置灰（绝不把半套附件发出去）
+   · 只有附件没有文字 ⇒ content 填占位（`[图片] a.png` / `[文件] b.pdf` / `[附件] N 个文件`）
+   · 换会话清空待发区：把 A 的附件发到 B 是错的，宁可让人重选
+   · 只有牧笛 IM 会话开附件：其它通道的上行接口不带文件，摆个按钮在那儿是骗人 */
+
+const ATT_MAX_FILES = 5;                       // 单条消息最多 5 个（服务端同口径）
+const ATT_MAX_BYTES = 25 * 1024 * 1024;        // 单个文件上限（服务端 25MB）
+const ATT_MAX_TOTAL = 50 * 1024 * 1024;        // 单条消息合计上限
+
+const attachBtn = document.getElementById('say-attach');
+const attachFile = document.getElementById('say-file');
+const pendingEl = document.getElementById('say-pending');
+const sendBtn = document.getElementById('say-send');
+const colChatEl = document.getElementById('col-chat');
+const dropOverlay = document.getElementById('drop-overlay');
+
+/** 待发附件：{key,file,name,mime,size,kind,status,pctValue,file_id,error,xhr,...} */
+const pending = [];
+let attSeq = 0;
+let attEnabled = false;
+
+const ATT_STATUS_TEXT = { uploading: '上传中', ready: '待发', failed: '失败·重试' };
+
+function attHumanSize(value) {
+  const size = Number(value) || 0;
+  if (size < 1024) return `${size} B`;
+  if (size < 1024 * 1024) return `${(size / 1024).toFixed(size < 10 * 1024 ? 1 : 0)} KB`;
+  return `${(size / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+/* 图片走内联预览，其余走卡片。mime 缺失时退回扩展名判 —— 截图粘贴常常只有 name 没有 type。 */
+function attKindOf(item) {
+  const mime = String((item && item.mime) || '');
+  if (mime.indexOf('image/') === 0) return 'image';
+  if (!mime) {
+    const name = String((item && item.name) || '');
+    if (/\.(png|jpe?g|gif|webp|bmp|avif|svg)$/i.test(name)) return 'image';
+  }
+  return 'file';
+}
+
+/* 读路径：只认有 file_id 的项（没有就下不到），形状不对一律不抛 —— 旧数据不该让整页白掉 */
+function attListOf(items) {
+  if (!Array.isArray(items)) return [];
+  return items
+    .filter((it) => it && typeof it === 'object' && String(it.file_id || '').trim())
+    .map((it) => ({
+      file_id: String(it.file_id).trim(),
+      name: String(it.name || '').trim() || '附件',
+      mime: String(it.mime || '').trim(),
+      size: Number(it.size) > 0 ? Number(it.size) : 0,
+      kind: String(it.kind || '').trim(),
+    }));
+}
+
+function attPlaceholder(list) {
+  if (list.length === 1) {
+    const it = list[0];
+    return attKindOf(it) === 'image' ? `[图片] ${it.name}` : `[文件] ${it.name}`;
+  }
+  return `[附件] ${list.length} 个文件`;
+}
+
+/* 这条 content 是不是「纯附件占位」：是就别再当正文渲染一遍 */
+function attIsPlaceholderText(text, list) {
+  const t = String(text == null ? '' : text).trim();
+  if (!t || !Array.isArray(list) || !list.length) return false;
+  if (t === attPlaceholder(list)) return true;
+  if (list.length !== 1) return false;
+  const name = String(list[0].name || '');
+  return t === `[图片] ${name}` || t === `[文件] ${name}`;
+}
+
+function attFileUrl(fileId) {
+  return `api/im/files/${encodeURIComponent(String(fileId || ''))}`;
+}
+
+function attFileNode(it, url) {
+  const a = el('a', 'att-file');
+  a.href = url;
+  a.target = '_blank';
+  a.rel = 'noopener noreferrer';
+  a.title = it.size ? `${it.name} · ${attHumanSize(it.size)}` : it.name;
+  a.appendChild(el('span', 'att-ico', '📄'));
+  const info = el('span', 'att-info');
+  info.appendChild(el('span', 'att-name', it.name));
+  if (it.size) info.appendChild(el('span', 'att-sub', attHumanSize(it.size)));
+  a.appendChild(info);
+  return a;
+}
+
+/* 图挂了也不留白块：换成同形状的卡片，点开还能拿到原文件 */
+function attBrokenNode(it, url) {
+  const a = attFileNode(it, url);
+  a.classList.add('broken');
+  const ico = a.querySelector('.att-ico');
+  if (ico) ico.textContent = '⚠️';
+  const info = a.querySelector('.att-info');
+  if (info) {
+    const sub = info.querySelector('.att-sub');
+    if (sub) sub.textContent = '图片加载失败，点开试试';
+    else info.appendChild(el('span', 'att-sub', '图片加载失败，点开试试'));
+  }
+  return a;
+}
+
+/* 气泡里的附件块：先于文字（飞书同序） */
+function attBubbleNode(list) {
+  const box = el('div', 'att-box');
+  list.forEach((it) => {
+    const url = attFileUrl(it.file_id);
+    if (attKindOf(it) === 'image') {
+      const wrap = el('a', 'att-img is-loading');
+      wrap.href = url;
+      wrap.target = '_blank';            // 点击新窗口看原图
+      wrap.rel = 'noopener noreferrer';
+      const img = document.createElement('img');
+      img.alt = it.name || '图片';
+      img.decoding = 'async';
+      // **不**用 loading="lazy"：后台标签页里 visibilityState=hidden，懒加载的图永远不开始取，
+      // 屏幕上就留一块空白 —— 那正是「不要留白块」要避免的。占位由 `.is-loading` 兜住。
+      img.addEventListener('load', () => wrap.classList.remove('is-loading'));
+      img.addEventListener('error', () => { wrap.replaceWith(attBrokenNode(it, url)); });
+      img.src = url;
+      wrap.appendChild(img);
+      box.appendChild(wrap);
+    } else {
+      box.appendChild(attFileNode(it, url));
+    }
+  });
+  return box;
+}
+
+/* ── 待发区 ─────────────────────────────────────────── */
+
+function attReady() { return pending.filter((it) => it.status === 'ready'); }
+function attBusy() { return pending.some((it) => it.status === 'uploading'); }
+function attFailed() { return pending.some((it) => it.status === 'failed'); }
+
+function attSyncSend() {
+  if (sendBtn) {
+    const busy = attBusy();
+    const failed = attFailed();
+    sendBtn.disabled = busy || failed;
+    sendBtn.title = busy ? '等待上传完成'
+      : (failed ? '有附件上传失败：点一下 chip 重试，或先移除' : '');
+  }
+  const hint = pendingEl && pendingEl.querySelector('.pending-hint');
+  if (hint) {
+    hint.textContent = attBusy() ? '等待上传完成…'
+      : (attFailed() ? '上传失败，点一下 chip 重试' : '');
+  }
+}
+
+function attSetEnabled(on) {
+  attEnabled = !!on;
+  if (attachBtn) {
+    attachBtn.hidden = !attEnabled;
+    attachBtn.title = attEnabled ? '添加附件' : '这个通道暂不支持附件';
+    attachBtn.setAttribute('aria-hidden', attEnabled ? 'false' : 'true');
+  }
+  attSyncSend();
+}
+
+function attReset() {
+  pending.forEach((it) => { if (it.xhr) { try { it.xhr.abort(); } catch (_) { /* 已结束 */ } } });
+  pending.length = 0;
+  attRender();
+}
+
+function attRemove(it) {
+  const at = pending.indexOf(it);
+  if (at < 0) return;
+  if (it.xhr) { try { it.xhr.abort(); } catch (_) { /* 已结束 */ } }
+  pending.splice(at, 1);
+  attRender();
+}
+
+function attRetry(it) {
+  if (!it || it.status !== 'failed') return;
+  attUpload(it);
+}
+
+function attChipPaint(it) {
+  if (!it || !it.chip) return;
+  it.chip.dataset.status = it.status;
+  if (it.nameNode) it.nameNode.textContent = it.name;
+  if (it.sizeNode) it.sizeNode.textContent = attHumanSize(it.size);
+  const uploading = it.status === 'uploading';
+  if (it.fill) it.fill.style.width = `${uploading ? Math.max(4, Math.min(100, it.pctValue || 0)) : 0}%`;
+  if (it.pctNode) {
+    it.pctNode.textContent = uploading ? `${Math.round(it.pctValue || 0)}%` : (ATT_STATUS_TEXT[it.status] || '');
+  }
+  it.chip.title = it.status === 'failed'
+    ? `${it.name}：${it.error || '上传失败'}`
+    : `${it.name}${it.size ? ' · ' + attHumanSize(it.size) : ''}`;
+}
+
+function attChip(it) {
+  const chip = el('div', 'att-chip');
+  chip.setAttribute('role', 'listitem');
+  chip.appendChild(el('span', 'att-ico', attKindOf(it) === 'image' ? '🖼️' : '📄'));
+  it.nameNode = el('span', 'att-name', it.name);
+  it.sizeNode = el('span', 'att-size', attHumanSize(it.size));
+  chip.appendChild(it.nameNode);
+  chip.appendChild(it.sizeNode);
+
+  const bar = el('span', 'att-bar');
+  it.fill = el('i');
+  bar.appendChild(it.fill);
+  chip.appendChild(bar);
+
+  it.pctNode = el('span', 'att-pct', '');
+  chip.appendChild(it.pctNode);
+
+  const x = el('button', 'att-x', '✕');
+  x.type = 'button';
+  x.title = '移除';
+  x.setAttribute('aria-label', `移除附件 ${it.name}`);
+  x.addEventListener('click', (ev) => {
+    ev.preventDefault();
+    ev.stopPropagation();
+    attRemove(it);
+  });
+  chip.appendChild(x);
+
+  // 失败：点 chip 任意处重试（✕ 除外）
+  chip.addEventListener('click', (ev) => {
+    if (ev.target === x || x.contains(ev.target)) return;
+    if (it.status === 'failed') attRetry(it);
+  });
+
+  it.chip = chip;
+  attChipPaint(it);
+  return chip;
+}
+
+function attRender() {
+  if (!pendingEl) return;
+  pendingEl.innerHTML = '';
+  if (!pending.length) {
+    pendingEl.hidden = true;
+    attSyncSend();
+    return;
+  }
+  pendingEl.hidden = false;
+  const row = el('div', 'pending-row');
+  pending.forEach((it) => row.appendChild(attChip(it)));
+  pendingEl.appendChild(row);
+  pendingEl.appendChild(el('span', 'pending-hint', ''));
+  attSyncSend();
+}
+
+/* ── 上传 ───────────────────────────────────────────── */
+
+function attUpload(it) {
+  if (!it) return;
+  if (it.xhr) return;                       // 已经在传，别开第二条
+  it.status = 'uploading';
+  it.error = '';
+  it.pctValue = 0;
+  attChipPaint(it);
+  attSyncSend();
+
+  const xhr = new XMLHttpRequest();
+  it.xhr = xhr;
+
+  const fail = (msg) => {
+    it.xhr = null;
+    it.status = 'failed';
+    it.error = msg || '上传失败';
+    attChipPaint(it);
+    attSyncSend();
+  };
+
+  xhr.open('POST', 'api/im/files', true);
+  xhr.setRequestHeader('x-csrf-token', csrfToken());   // 双提交令牌：POST 一律要
+  xhr.timeout = 120000;
+  xhr.upload.onprogress = (ev) => {
+    if (!ev.lengthComputable || !ev.total) return;
+    // 留 1% 给「服务端落盘」：100% 但还没回包时进度条不该显示已完成
+    it.pctValue = Math.min(99, Math.round((ev.loaded / ev.total) * 100));
+    attChipPaint(it);
+  };
+  xhr.onload = () => {
+    if (xhr.status === 401) { location.href = 'login'; return; }
+    let data = {};
+    try { data = JSON.parse(xhr.responseText || '{}'); } catch (_) { data = {}; }
+    if ((xhr.status === 200 || xhr.status === 201) && data && data.ok && data.file_id) {
+      it.xhr = null;
+      it.file_id = String(data.file_id);
+      if (data.name) it.name = String(data.name);
+      if (data.mime) it.mime = String(data.mime);
+      if (Number(data.size) > 0) it.size = Number(data.size);
+      it.kind = attKindOf(it);
+      it.status = 'ready';
+      it.pctValue = 100;
+      attChipPaint(it);
+      attSyncSend();
+      return;
+    }
+    fail((data && data.error) || `上传失败 HTTP ${xhr.status}`);
+  };
+  xhr.onerror = () => fail('网络不通，点一下重试');
+  xhr.ontimeout = () => fail('上传超时，点一下重试');
+  xhr.onabort = () => { if (it.status === 'uploading') fail('已取消'); };
+
+  const fd = new FormData();
+  fd.append('file', it.file, it.name);      // 字段名 file：与 POST /api/im/files 约定一致
+  xhr.send(fd);
+}
+
+function attAddFiles(files) {
+  if (!attEnabled) { note('这个通道暂不支持附件', true); return; }
+  const list = Array.from(files || []).filter(Boolean);
+  if (!list.length) return;
+
+  let rejected = 0;
+  let tooBig = '';
+  list.forEach((file) => {
+    if (pending.length >= ATT_MAX_FILES) { rejected += 1; return; }
+    const size = Number(file.size) || 0;
+    if (size > ATT_MAX_BYTES) { tooBig = file.name; return; }
+    const used = pending.reduce((n, it) => n + (Number(it.size) || 0), 0);
+    if (used + size > ATT_MAX_TOTAL) { note('附件合计不能超过 50MB', true); return; }
+
+    const name = String(file.name || '').trim() || `附件-${Date.now()}`;
+    const item = {
+      key: `att-${++attSeq}`,
+      file, name, size,
+      mime: String(file.type || ''),
+      kind: attKindOf({ name, mime: file.type }),
+      status: 'uploading',
+      pctValue: 0,
+      file_id: '',
+      error: '',
+      xhr: null,
+    };
+    pending.push(item);
+    attUpload(item);
+  });
+
+  if (tooBig) note(`「${tooBig}」超过 25MB，未添加`, true);
+  if (rejected) note(`一条消息最多 ${ATT_MAX_FILES} 个附件`, true);
+  attRender();
+}
+
+/* ── 三个入口：选文件 / 粘贴截图 / 拖拽入框 ──────────── */
+
+if (attachBtn && attachFile) {
+  attachBtn.addEventListener('click', () => {
+    if (!attEnabled) { note('这个通道暂不支持附件', true); return; }
+    attachFile.value = '';                  // 同一个文件连选两次也要能触发 change
+    attachFile.click();
+  });
+  attachFile.addEventListener('change', () => {
+    const files = attachFile.files ? Array.from(attachFile.files) : [];
+    attachFile.value = '';
+    if (files.length) attAddFiles(files);
+  });
+}
+
+if (input) {
+  // 截图后 Ctrl+V：clipboardData.files 里有图 ⇒ 直接入队；纯文本粘贴走浏览器默认
+  input.addEventListener('paste', (ev) => {
+    if (!attEnabled) return;
+    const dt = ev.clipboardData;
+    const files = dt ? Array.from(dt.files || []) : [];
+    if (!files.length) return;
+    ev.preventDefault();
+    attAddFiles(files);
+  });
+}
+
+function attHasFiles(ev) {
+  const dt = ev.dataTransfer;
+  if (!dt) return false;
+  const types = dt.types ? Array.from(dt.types) : [];
+  if (types.indexOf('Files') >= 0) return true;
+  return !!(dt.files && dt.files.length);
+}
+
+function attOverlay(on) {
+  if (dropOverlay) dropOverlay.hidden = !on;
+}
+
+let attDragDepth = 0;
+
+function attDragEnd() {
+  attDragDepth = 0;
+  attOverlay(false);
+}
+
+if (colChatEl) {
+  colChatEl.addEventListener('dragenter', (ev) => {
+    if (!attEnabled || !attHasFiles(ev)) return;
+    ev.preventDefault();
+    attDragDepth += 1;
+    attOverlay(true);
+  });
+  colChatEl.addEventListener('dragover', (ev) => {
+    if (!attEnabled || !attHasFiles(ev)) return;
+    ev.preventDefault();                   // 不拦这一下就收不到 drop
+    if (ev.dataTransfer) ev.dataTransfer.dropEffect = 'copy';
+    attOverlay(true);
+  });
+  colChatEl.addEventListener('dragleave', (ev) => {
+    if (!attEnabled || !attDragDepth) return;
+    attDragDepth = Math.max(0, attDragDepth - 1);   // 子元素进出也触发：数着来
+    if (!attDragDepth) attOverlay(false);
+  });
+  colChatEl.addEventListener('drop', (ev) => {
+    attDragEnd();
+    if (!attEnabled) return;
+    const files = ev.dataTransfer ? Array.from(ev.dataTransfer.files || []) : [];
+    if (!files.length) return;
+    ev.preventDefault();                   // 别让浏览器把文件当页面打开
+    attAddFiles(files);
+  });
+}
+window.addEventListener('dragend', attDragEnd);
+window.addEventListener('blur', attDragEnd);
+
+/* 发送：先乐观插入，再等回包；失败要说清楚（503 = 该账号未绑定牧笛身份）
+   附件与文字是**同一条消息**：附件先上传拿 file_id，再随 meta.attachments 一起发。 */
+async function sendIm(tab, text, attachments) {
+  const atts = attListOf(Array.isArray(attachments) ? attachments : []);
+  const meta = atts.length ? { attachments: atts } : null;
+  // 只有附件没有文字 ⇒ content 填占位（服务端「content 不能为空」的约束不动）
+  const content = String(text || '').trim() ? text : attPlaceholder(atts);
+
   const clientMsgId = (window.crypto && crypto.randomUUID)
     ? crypto.randomUUID()
     : `${Date.now()}${Math.random().toString(16).slice(2)}`;
-  imAppend({ msg_id: clientMsgId, seq: 0, sender_uid: (currentUser && currentUser.uid) || '', content: text }, tab);
+  imAppend({
+    msg_id: clientMsgId, seq: 0, sender_uid: (currentUser && currentUser.uid) || '',
+    content, meta: meta || {},
+  }, tab);
 
   input.value = '';
   autoGrow();
 
   try {
+    const body = {
+      to: tab.uid,
+      content,
+      client_msg_id: clientMsgId,
+      conversation_id: state.im.cid || undefined,
+    };
+    if (meta) body.meta = meta;
     const res = await fetch('api/im/messages', {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'x-csrf-token': csrfToken() },
-      body: JSON.stringify({
-        to: tab.uid,
-        content: text,
-        client_msg_id: clientMsgId,
-        conversation_id: state.im.cid || undefined,
-      }),
+      body: JSON.stringify(body),
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok || !data.ok) {
+      // 失败：待发区**不清**（可重试，不用重选文件）
       note(`发送失败 HTTP ${res.status}${data.error ? '：' + data.error : ''}`, true);
       return;
     }
@@ -1112,6 +1577,7 @@ async function sendIm(tab, text) {
     const msg = data.message || {};
     if (msg.msg_id) state.im.seen.add(msg.msg_id);
     if (typeof msg.seq === 'number' && msg.seq > state.im.seq) state.im.seq = msg.seq;
+    if (atts.length) attReset();          // 发出去了才清空待发区
     // 第一句消息才把会话建出来 ⇒ 这时才谈得上订阅事件流
     if (!state.im.es && !state.im.degraded) imOpenStream(tab);
   } catch (err) {
@@ -1154,16 +1620,21 @@ form.addEventListener('submit', async (ev) => {
   ev.preventDefault();
   // 空判断与内容分离：只看是不是全空白，发送的是原文 —— 首尾换行也是正文，不裁
   const text = input.value;
-  if (!text.trim()) return;
 
   const tab = state.tabs.find((t) => t.id === state.activeId);
   if (!tab) return;
-  // 一对一会话：走牧笛（以登录者 uid 署名）
+  // 一对一会话：走牧笛（以登录者 uid 署名）；附件与文字同一条消息发出
   if (tab.kind === 'im') {
     if (input.disabled) return;
-    await sendIm(tab, text);
+    if (attBusy()) { note('等待上传完成', true); return; }
+    if (attFailed()) { note('有附件上传失败：点一下 chip 重试，或移除后再发', true); return; }
+    const atts = attReady();
+    if (!text.trim() && !atts.length) return;     // 既没字也没附件 ⇒ 不发空消息
+    await sendIm(tab, text, atts);
     return;
   }
+
+  if (!text.trim()) return;
   if (tab.kind === 'flute') return;
 
   const mine = bubble('我', text, true);

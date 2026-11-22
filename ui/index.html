@@ -7,7 +7,7 @@
   <title>牧羊人 · Web</title>
   <!-- 先定主题再加载样式，避免首屏闪一下 -->
   <script src="ui/theme.js?v=7"></script>
-  <link rel="stylesheet" href="ui/base.css?v=13">
+  <link rel="stylesheet" href="ui/base.css?v=16">
   <link rel="stylesheet" href="ui/theme.css?v=9">
 </head>
 <body>
@@ -107,13 +107,20 @@
     <section class="col" id="col-chat">
       <h2 id="chat-title">牧羊人</h2>
       <div id="chat" class="scroll"></div>
+      <!-- 拖拽入框：只在有文件悬在聊天区时露出来，不占布局 -->
+      <div class="drop-overlay" id="drop-overlay" hidden><span>松手添加附件</span></div>
       <form id="say-form">
+        <button id="say-attach" class="attach-btn" type="button"
+                aria-label="添加附件" title="添加附件" hidden>📎</button>
         <div class="say-field">
+          <!-- 待发区：每个附件一个 chip（上传中带进度条，失败变红可点重试） -->
+          <div class="pending" id="say-pending" role="list" aria-label="待发附件" hidden></div>
           <textarea id="say-input" rows="1" enterkeyhint="enter"
                     placeholder="说点什么…" autocomplete="off" autocapitalize="off"></textarea>
         </div>
         <button id="say-send" type="submit">发送</button>
       </form>
+      <input type="file" id="say-file" multiple hidden>
     </section>
 
     <!-- 右：Story（默认）/ 垂类面板 -->
@@ -127,6 +134,6 @@
   </main>
 
   <script src="ui/md.js?v=7"></script>
-  <script src="ui/app.js?v=13"></script>
+  <script src="ui/app.js?v=16"></script>
 </body>
 </html>
