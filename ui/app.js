@@ -382,6 +382,8 @@ function imFreshState() {
     errors: 0,       // 连续 onerror 次数：≥2 判定这条路走不了 SSE
     degraded: false, // 已退回轮询
     typing: false,   // 对端正在思考
+    progressSeen: new Set(), // 已画过的 agent_progress 事件 id（重连/回补不重复）
+    prog: { key: null, row: null, text: null, label: null, startedAt: 0, noticed: false, edited: false },
     reactions: new Map(), // key（msg_id / seq:x）→ [{emoji, count, mine}]
     progress: null,       // 工具进度行（过程面）：{turnId, tool, node, startedAt, ...}
     nodes: new Map(),     // key → 气泡 DOM（表情更新只改这一条，不重绘列表）
@@ -452,6 +454,8 @@ function imMessageNode(m, tab, opts) {
   // 附件（设计方案 §6.3）：服务端已经把 meta.attachments 白名单过一遍；
   // 老消息没有 meta ⇒ 空表 ⇒ 与改造前的纯文字渲染完全一致
   const atts = attListOf(m && m.meta && m.meta.attachments);
+  // 空消息不画：既没正文也没附件 ⇒ 画出来就是一个空气泡（没有信息，只有噪音）
+  if (!String((m && m.content) || '').trim() && !atts.length) return null;
   const node = bubble(
     mine ? '我' : (m.sender_handle || tab.title),
     m.content || '',
@@ -697,12 +701,10 @@ const IM_PROGRESS_MIN_MS = 500;
 const IM_PROGRESS_STALE_MS = 90000;   // 90 秒没有任何新进度 ⇒ 认为这一轮已结束
 
 function imProgressClear() {
-  const p = state.im && state.im.progress;
-  if (!p) return;
-  if (p.timer) { clearTimeout(p.timer); p.timer = null; }
-  if (p.tick) { clearInterval(p.tick); p.tick = null; }
-  if (p.node && p.node.parentNode) p.node.remove();
-  state.im.progress = null;
+  // 只清节点，不动账号数据：切会话 / 重连时不留旧会话的工具消息
+  if (!state.im) return;
+  for (const n of chat.querySelectorAll('.prog-row')) n.remove();
+  imProgressBreak();
 }
 
 function imProgressLabel(p) {
@@ -854,49 +856,173 @@ function imProgressPaint() {
   if (imAtBottom()) chat.scrollTop = chat.scrollHeight;
 }
 
+function imAnchorFor(createdAt) {
+  if (!createdAt) return null;
+  const nodes = chat.querySelectorAll('[data-created-at]');
+  for (const n of nodes) {
+    const ts = n.getAttribute('data-created-at');
+    if (ts && ts > createdAt) return n;
+  }
+  return null;
+}
+
+/* 按时间戳插入；锚点可能在 .row 内部，所以统一提到顶层再插 */
+function imInsertAt(node, createdAt) {
+  const a = imAnchorFor(createdAt);
+  const top = a ? (a.parentNode === chat ? a : a.closest('.row')) : null;
+  if (top && top.parentNode === chat) chat.insertBefore(node, top);
+  else chat.appendChild(node);
+}
+
+/* 工具行 = 图标 + 短名 + 「：」+ 内容 —— 词表与牧羊人同源：
+   图标在 shepherd-flow/gateway/status.py 的 TOOL_ICONS，
+   短名在 shepherd-flow/locales/zh.yaml 的 tool.label.*。
+   适配器报的是机器名（terminal…）和带动词的摘要（「运行命令 …」），
+   这里做两件事：换成人话短名、把摘要开头重复的动词削掉。 */
+const TOOL_META = {
+  // ── 与牧羊人同源（shepherd-flow/gateway/status.py · TOOL_ICONS
+  //    + locales/zh.yaml · tool.label.*）─────────────────────────
+  read_file: { icon: '📖', label: '读取' },
+  write_file: { icon: '🖋️', label: '写入' },
+  search_files: { icon: '🔍', label: '搜索' },
+  patch: { icon: '🩹', label: '修复' },
+  terminal: { icon: '💻', label: '终端' },
+  process: { icon: '⚙️', label: '进程' },
+  process_manage: { icon: '⚙️', label: '进程' },
+  web_search: { icon: '🌐', label: '联网' },
+  web_extract: { icon: '📄', label: '抓取' },
+  send_message: { icon: '💬', label: '发信' },
+  flute_send: { icon: '💬', label: '发信' },
+  clarify: { icon: '❓', label: '追问' },
+  text_to_speech: { icon: '🔊', label: '朗读' },
+  execute_code: { icon: '🐍', label: '执行' },
+  delegate_task: { icon: '🤝', label: '委派' },
+  todo_list: { icon: '📋', label: '待办' },
+  cronjob_manage: { icon: '⏰', label: '定时' },
+  skill_view: { icon: '📚', label: '技能' },
+  skills_list: { icon: '📚', label: '技能' },
+  memory: { icon: '🧠', label: '记忆' },
+  // ── 只有 Hermes 侧才有（图标取 tools/ 注册表里的 emoji）──────
+  vision_analyze: { icon: '👁️', label: '看图' },
+  session_search: { icon: '🔎', label: '搜历史' },
+  tool_search: { icon: '🔎', label: '搜工具' },
+  tool_describe: { icon: '📖', label: '工具详情' },
+  tool_call: { icon: '🔧', label: '工具调用' },
+  kanban: { icon: '📋', label: '看板' },
+  // ── 牧羊人其余工具（本机未必注册，补齐以免哪天接线时落到 🔧）──
+  skill: { icon: '📚', label: '技能' },
+  fact_store: { icon: '🧠', label: '事实' },
+  fact_feedback: { icon: '👍', label: '反馈' },
+  db_query: { icon: '🗄️', label: '数据库' },
+  todo: { icon: '📋', label: '待办' },
+  cron: { icon: '⏰', label: '定时' },
+  list_flute_agents: { icon: '🎵', label: '牧笛' },
+  write_signal: { icon: '📡', label: '共享信号' },
+  declare_closure: { icon: '🏁', label: '声明收尾' },
+  story: { icon: '📋', label: '需求' },
+  story_flow: { icon: '🚦', label: '需求流程' },
+  story_delete: { icon: '🗑️', label: '需求' },
+  story_archive: { icon: '🗂️', label: '归档需求' },
+  story_approval: { icon: '🔐', label: '需求审批' },
+  project_create: { icon: '🏗️', label: '项目' },
+  project_list: { icon: '📁', label: '项目' },
+};
+
+const TOOL_VERBS = [
+  '运行命令', '运行代码', '搜索文件', '搜索网页', '读取文件', '写入文件', '读取网页',
+  '查看图片', '生成图片', '生成视频', '生成语音', '编辑', '提问', '搜索历史会话',
+  '阅读技能', '列出技能', '更新技能', '更新记忆', '更新任务', '委派任务',
+  '安排定时任务', '浏览', '点击', '输入',
+];
+
+function toolMeta(tool) {
+  const key = String(tool || '').trim();
+  if (TOOL_META[key]) return TOOL_META[key];
+  for (const k of Object.keys(TOOL_META)) {
+    if (key.startsWith(k)) return TOOL_META[k];
+  }
+  return { icon: '🔧', label: key || '工具' };
+}
+
+function stripToolVerb(summary) {
+  const s = String(summary || '').trim();
+  for (const v of TOOL_VERBS) {
+    if (s === v) return '';
+    if (s.startsWith(v)) return s.slice(v.length).replace(/^\s*[·:：\-]\s*/, '').trim();
+  }
+  return s;
+}
+
+function imProgressLabelOf(tool, summary) {
+  const meta = toolMeta(tool);
+  const body = stripToolVerb(summary);
+  return body ? `${meta.icon} ${meta.label}：${body}` : `${meta.icon} ${meta.label}`;
+}
+
+/* 断段：授权卡、超时提示、回合结束都要断，断完下一条工具调用另起一条消息 */
+function imProgressBreak() {
+  state.im.prog = { key: null, row: null, text: null, startedAt: 0, noticed: false, edited: false };
+}
+
+function imProgressNotice(text, createdAt) {
+  const row = el('div', 'row');
+  row.appendChild(el('div', 'avatar msg-avatar', '·'));
+  row.appendChild(el('div', 'prog-notice', text));
+  imInsertAt(row, createdAt);
+  if (imAtBottom()) scrollDown();
+}
+
+/* 工具调用（过程面）——对齐飞书：
+   ① 同一回合的工具调用是**一条可编辑的消息**，内容随最新动作替换；
+   ② 编辑过的，末尾挂灰色（已编辑）；
+   ③ 被授权卡 / 3 分钟提示打断后，下一条另起新消息，不续写。 */
 function imProgressEvent(evt, tab) {
-  if (state.im.uid !== tab.uid) return;          // 旧会话的迟到帧
-  const turnId = String((evt && evt.turn_id) || '');
-  const tool = String((evt && evt.tool) || '').trim();
-  const state0 = evt && evt.state;
-
-  // turn 变了 = 新的一轮：上一轮的行必须整条消失（不叠影）
-  if (state.im.progress && turnId && state.im.progress.turnId && turnId !== state.im.progress.turnId) {
-    imProgressClear();
+  const uid = (tab && tab.uid) || state.im.uid;
+  if (state.im.uid !== uid) return;                // 旧会话的迟到帧
+  const id = Number(evt && evt.id) || 0;
+  if (id) {
+    if (state.im.progressSeen.has(id)) return;
+    state.im.progressSeen.add(id);
+    if (id > state.im.afterId) state.im.afterId = id;
   }
-  let p = state.im.progress;
-  const now = Date.now();
 
-  if (!p) {
-    p = state.im.progress = {
-      turnId, tool, node: null, startedAt: now, lastPaint: 0, timer: null, tick: null,
+  const createdAt = String((evt && evt.created_at) || '');
+  const ts = Number(evt && evt.ts) ? Number(evt.ts) * 1000
+    : (Date.parse(createdAt.replace(' ', 'T')) || Date.now());
+  const key = String((evt && evt.turn_id) || ('t' + id));
+  const label = imProgressLabelOf(evt && evt.tool, evt && evt.summary);
+  const p = state.im.prog;
+
+  // 同一回合跑过 3 分钟：先留一条提示，再另起一条（对齐飞书的中断表现）
+  if (p.key === key && p.startedAt && !p.noticed && ts - p.startedAt > 180000) {
+    p.noticed = true;
+    imProgressNotice('这一步已经跑了 3 分钟以上，还在继续', createdAt);
+    imProgressBreak();
+  }
+
+  const cur = state.im.prog;
+  if (cur.key !== key || !cur.row || !cur.row.isConnected) {
+    const row = el('div', 'row prog-row');
+    row.appendChild(el('div', 'avatar msg-avatar', '🧰'));
+    const msg = el('div', 'msg progress-line');
+    const text = el('span', 'ptext', label);
+    const mark = el('span', 'edited', '（已编辑）');
+    mark.hidden = true;
+    msg.appendChild(text);
+    msg.appendChild(mark);
+    row.appendChild(msg);
+    imInsertAt(row, createdAt);
+    state.im.prog = {
+      key, row, text, mark, lines: [label],
+      startedAt: ts, noticed: false, edited: false,
     };
-    p.node = el('div', 'progress-line');
-    p.node.textContent = imProgressLabel(p);
-    chat.appendChild(p.node);              // 列表末尾 = 最后一条气泡下方
-    p.lastPaint = now;
-    if (imAtBottom()) scrollDown();
-    // 秒数自己走：不靠新事件也能看出「还在跑」
-    p.tick = setInterval(() => {
-      const cur = state.im.progress;
-      if (!cur || cur !== p) return;
-      if (Date.now() - cur.lastPaint > IM_PROGRESS_STALE_MS) { imProgressClear(); return; }
-      if (cur.node) cur.node.textContent = imProgressLabel(cur);
-    }, 1000);
-    return;
+  } else if (cur.lines[cur.lines.length - 1] !== label) {
+    // 加法：每多一次工具调用就多一行，**不覆盖**前面的（对齐飞书）
+    cur.lines.push(label);
+    cur.text.textContent = cur.lines.join('\n');
+    if (!cur.edited) { cur.edited = true; cur.mark.hidden = false; }
   }
-
-  if (tool) p.tool = tool;
-  if (state0 === 'error') p.node.classList.add('err');
-  else p.node.classList.remove('err');
-
-  // 合并成一行：内容换了，行不换。节流到 500ms ⇒ 单条停留够久、不闪。
-  const wait = IM_PROGRESS_MIN_MS - (now - p.lastPaint);
-  if (wait <= 0) {
-    imProgressPaint();
-  } else if (!p.timer) {
-    p.timer = setTimeout(() => { p.timer = null; imProgressPaint(); }, wait);
-  }
+  if (imAtBottom()) scrollDown();
 }
 
 /* 同一条消息只画一次：乐观插入、SSE 推送与轮询回包都靠 msg_id 去重。
@@ -909,7 +1035,7 @@ function imAppend(m, tab, opts) {
   if (typeof m.seq === 'number' && m.seq > state.im.seq) state.im.seq = m.seq;
   const wasBottom = imAtBottom();
   const prevTop = chat.scrollTop;
-  imMessageNode(m, tab);
+  if (!imMessageNode(m, tab)) return false;      // 空消息：不占位、不计数
   const mine = !!(m.sender_uid && currentUser && m.sender_uid === currentUser.uid);
   if (quiet || state.im.booting) return true;
   if (wasBottom) {
@@ -931,6 +1057,7 @@ function imPrepend(m, tab, anchor) {
   if (key && state.im.seen.has(key)) return false;
   if (key) state.im.seen.add(key);
   const node = imMessageNode(m, tab, { append: false });
+  if (!node) return false;                       // 空消息：不占位
   const item = node.parentRow || node;
   const anchorItem = anchor && (anchor.parentRow || anchor);
   if (anchorItem && anchorItem.parentNode === chat) chat.insertBefore(item, anchorItem);
@@ -981,8 +1108,8 @@ async function imLoad(tab) {
   imMarkRead(tab);                           // 落在底部 ⇒ 报已读（服务端只升不降）
 }
 
-/* 事件游标：把这条会话已有的事件走一遍，只取最大 id（历史已由 imLoad 画过，
-   不再重复渲染）。取不到就回 0 —— 从头发一遍，靠 msg_id 去重兜住重复。 */
+/* 事件游标：把这条会话已有的事件走一遍 —— **顺带补画工具进度行**（刷新页面后
+   过程不丢），返回最大 id 作为 SSE 的 after_id。取不到就回 0（靠事件 id 去重兜住）。 */
 async function imEventCursor(cid) {
   let after = 0;
   for (let page = 0; page < 20; page++) {          // 上限 1 万条事件
@@ -998,6 +1125,12 @@ async function imEventCursor(cid) {
     }
     if (!data.ok) return 0;
     const events = data.events || [];
+    for (const evt of events) {
+      if (evt && evt.kind === 'agent_progress') {
+        imProgressEvent(Object.assign({ id: evt.id, created_at: evt.created_at }, evt.payload || {}),
+                        { uid: state.im.uid });
+      }
+    }
     if (events.length) after = Number(events[events.length - 1].id) || after;
     if (!data.has_more) return after;
   }
@@ -1021,7 +1154,7 @@ function imOnEvent(kind, ev, tab) {
   }
   if (kind === 'done') {
     state.im.typing = false;
-    imProgressClear();                 // 这一轮结束了：进度行不留残影
+    imProgressBreak();                 // 回合结束：断段，但留下的工具消息不清
     imStatus(imBaseStatus(tab), !!tab.online);
     return;
   }
@@ -1033,8 +1166,7 @@ function imOnEvent(kind, ev, tab) {
   if (kind === 'message') {
     // 对端说话了 ⇒ 过程结束（typing 与 message 未必成对到达）
     if (evt.sender_uid && currentUser && evt.sender_uid !== currentUser.uid) {
-      state.im.typing = false;
-      imProgressClear();               // 正式回复到了 ⇒ 进度行消失（不剩残影）
+      state.im.typing = false;         // 进度行留着：对齐飞书，过程可回看
       imStatus(imBaseStatus(tab), !!tab.online);
     }
     imAppend(evt, tab);
@@ -1047,6 +1179,7 @@ function imOnEvent(kind, ev, tab) {
   }
   if (kind === 'approval_request' || kind === 'approval_resolved') {
     // 只是「有新变化」的信号：卡片状态仍以 GET ?status= 为准（事件不带全量）
+    if (kind === 'approval_request') imProgressBreak();   // 授权卡打断工具消息
     if (imApprovals) imApprovals.refresh();
     return;
   }
@@ -1117,6 +1250,22 @@ async function imTick(tab) {
       }
       imAppend(m, tab);
     });
+    // 降级通道也要有过程面：SSE 挂了就靠这里把 agent_progress 拉回来
+    const eres = await fetch(
+      `api/im/events?conversation_id=${encodeURIComponent(state.im.cid)}&after_id=${state.im.afterId}&limit=200`
+    );
+    if (eres.ok) {
+      const edata = await eres.json();
+      if (edata.ok) {
+        for (const evt of (edata.events || [])) {
+          if (evt && evt.kind === 'agent_progress') {
+            imProgressEvent(Object.assign({ id: evt.id, created_at: evt.created_at }, evt.payload || {}), tab);
+          } else if (Number(evt && evt.id) > state.im.afterId) {
+            state.im.afterId = Number(evt.id);
+          }
+        }
+      }
+    }
     if (imApprovals) imApprovals.refresh();   // 降级通道里卡片也要跟上
   } catch { /* 下一轮再试，不打扰用户 */ }
 }

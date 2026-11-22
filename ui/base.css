@@ -167,20 +167,35 @@ button:hover { filter: brightness(1.08); }
 /* ── 工具进度行（过程面 · 设计 §3.2）────────────────────
    挂在最后一条气泡下方的一行灰字：`⏳ terminal · 3s`。
    同一个 turn_id 只占一行（内容替换，不堆叠）；等宽字体让「在跑命令」一眼可读。 */
+/* 工具调用消息（过程面）：和普通消息同一条行结构 ⇒ 高度天然随内容长，
+   不再自己算宽高。一回合一条、就地编辑，编辑过挂灰色（已编辑）。 */
 .progress-line {
-  align-self: flex-start;
-  max-width: 100%;
-  padding: 2px 9px;
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--muted) 10%, transparent);
-  color: var(--muted);
-  font-family: var(--mono);
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--muted) 9%, transparent);
+  color: var(--fg);                    /* 正文黑；只有（已编辑）是灰的 */
+  font-family: var(--mono, ui-monospace, SFMono-Regular, Menlo, monospace);
   font-size: 12px;
-  line-height: 1.6;
+  line-height: 1.65;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  height: auto;
+  max-width: 100%;
+}
+.progress-line .edited {
+  margin-left: 6px;
+  font-size: 11px;
+  color: var(--muted);                 /* 灰只留给后缀 */
+  opacity: 0.85;
   white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  animation: progressIn 0.16s ease-out;
+}
+.prog-notice {
+  font-size: 12px;
+  color: var(--muted);
+  opacity: 0.8;
+  padding: 5px 0;
+  line-height: 1.5;
 }
 .progress-line.err { color: var(--danger); }
 @keyframes progressIn { from { opacity: 0; transform: translateY(-2px); } to { opacity: 1; } }
