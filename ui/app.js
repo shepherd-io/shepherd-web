@@ -424,6 +424,16 @@ const imApprovals = window.ShellApprovals ? window.ShellApprovals.create({
   listUrl: (cid) => `api/im/approvals?conversation_id=${encodeURIComponent(cid)}`,
   resolveUrl: 'api/im/approvals/resolve',
   headers: () => ({ 'x-csrf-token': csrfToken() }),
+  // 卡片落在申请发生的那一刻，不跟到最后一条消息后面。
+  anchorFor: (createdAt) => {
+    if (!createdAt) return null;
+    const nodes = chat.querySelectorAll('[data-created-at]');
+    for (const n of nodes) {
+      const ts = n.getAttribute('data-created-at');
+      if (ts && ts > createdAt) return n;
+    }
+    return null;
+  },
   onError: (text) => note(text, true),
   onLayout: () => { if (imAtBottom()) scrollDown(); },   // 只有本来就贴底才跟随
 }) : null;
@@ -448,6 +458,10 @@ function imMessageNode(m, tab, opts) {
     mine,
     Object.assign({}, opts || {}, atts.length ? { attachments: atts } : null)
   );
+  // 时间轴锚点：授权卡按 created_at 插到「第一条比它新的消息」之前。
+  // 字符串比较即可 —— `YYYY-MM-DD HH:MM:SS` 定长零填充，字典序 = 时间序。
+  const rowEl = (node && node.parentNode) || node;
+  if (rowEl && m.created_at) rowEl.setAttribute('data-created-at', m.created_at);
   const key = m.msg_id || (typeof m.seq === 'number' && m.seq > 0 ? 'seq:' + m.seq : '');
   if (key) {
     node.dataset.key = key;
