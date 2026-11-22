@@ -412,7 +412,21 @@ function imReset() {
   imProgressClear();          // 进度行的定时器 / 节点不能跟着旧会话留下
   imClearNewBadge();          // 切换会话清空未读计数（设计 §14）
   state.im = imFreshState();
+  if (imApprovals) imApprovals.reset();   // 切会话：旧会话的卡片不能留在页面上
 }
+
+/* 授权卡片（设计 approval.md §11.4）：网页与嵌入窗共用 ui/approval-card.js。
+   授权是服务端对象、不是一条消息 —— 状态只认 GET ?status=，按钮文案只认 actions。
+   这里只负责三件事：进会话拉一次、SSE/轮询有变化时刷新、切会话清空。 */
+const imApprovals = window.ShellApprovals ? window.ShellApprovals.create({
+  mount: chat,
+  viewerUid: () => (currentUser && currentUser.uid) || '',
+  listUrl: (cid) => `api/im/approvals?conversation_id=${encodeURIComponent(cid)}`,
+  resolveUrl: 'api/im/approvals/resolve',
+  headers: () => ({ 'x-csrf-token': csrfToken() }),
+  onError: (text) => note(text, true),
+  onLayout: () => { if (imAtBottom()) scrollDown(); },   // 只有本来就贴底才跟随
+}) : null;
 
 function imStatus(text, ok) {
   modeBadge.textContent = text;
@@ -942,6 +956,8 @@ async function imLoad(tab) {
     im.oldest = list.length ? (Number(list[0].seq) || 0) : 0;
     if (!list.length) note('还没有消息，说第一句吧');
     else imDrawUnreadDivider(list);          // 未读分界：只在这次进来时画一条
+    // 有会话才可能有授权：进来先拉一次（刷新页面后卡片状态也从这里恢复）
+    if (imApprovals) imApprovals.setConversation(im.cid);
   } catch (err) {
     note(`会话读取失败：${err}`, true);
   } finally {
@@ -1015,6 +1031,11 @@ function imOnEvent(kind, ev, tab) {
     imApplyReactionEvent(evt);
     return;
   }
+  if (kind === 'approval_request' || kind === 'approval_resolved') {
+    // 只是「有新变化」的信号：卡片状态仍以 GET ?status= 为准（事件不带全量）
+    if (imApprovals) imApprovals.refresh();
+    return;
+  }
   if (kind === 'error') note(evt.error || evt.message || '牧笛报错', true);
 }
 
@@ -1057,6 +1078,8 @@ async function imOpenStream(tab) {
   es.addEventListener('done', (ev) => imOnEvent('done', ev, tab));
   es.addEventListener('reaction', (ev) => imOnEvent('reaction', ev, tab));
   es.addEventListener('agent_progress', (ev) => imOnEvent('agent_progress', ev, tab));
+  es.addEventListener('approval_request', (ev) => imOnEvent('approval_request', ev, tab));
+  es.addEventListener('approval_resolved', (ev) => imOnEvent('approval_resolved', ev, tab));
   es.addEventListener('error', (ev) => imOnEvent('error', ev, tab));
 }
 
@@ -1080,6 +1103,7 @@ async function imTick(tab) {
       }
       imAppend(m, tab);
     });
+    if (imApprovals) imApprovals.refresh();   // 降级通道里卡片也要跟上
   } catch { /* 下一轮再试，不打扰用户 */ }
 }
 
