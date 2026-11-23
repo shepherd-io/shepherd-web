@@ -218,3 +218,6 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# 私有词表（不进仓库，链到仓库外）
+redline-private.patterns
