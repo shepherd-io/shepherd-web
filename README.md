@@ -84,6 +84,21 @@ curl -s localhost:8800/api/ui
 - iOS 输入框是 `textarea` + `enterkeyhint="send"`，别换回 `input`
 - 移动端是两级结构（列表 / 对话二选一），不是三栏压缩
 
+## 仓库标配：提交前红线检查
+
+本仓库带 `pre-push` hook：推送前自动跑 `scripts/prepush-redline-check.sh`，
+未推送提交里出现凭据 / 真实平台 ID / 绝对 home 路径等红线时**直接拒绝 push**。
+
+克隆后装一次（每个仓库一次）：
+
+```bash
+bash scripts/install-git-hooks.sh
+```
+
+它会设置 `core.hooksPath=.githooks`。验证：`git config --get core.hooksPath`。
+私有词表不进仓库，用 `REDLINE_PRIVATE_PATTERNS` 指向仓库外的文件；没有加载
+私有词表时脚本会明确提示「仅运行通用规则」。
+
 ## 许可
 
 待定。
