@@ -19,6 +19,6 @@ jobs:
     timeout-minutes: 5
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
       - name: Validate shell contract and local assets
         run: python3 scripts/check-static.py
