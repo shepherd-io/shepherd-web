@@ -4,7 +4,7 @@
 
 The default Web shell for Shepherd. It provides a conversation list, a message stream, and a panel slot for vertical UI, plus a login page and a mobile two-level layout.
 
-This repository contains **static UI assets only**. It does not contain a server, a vertical, or platform-adapter code.
+The deliverable is **static UI assets only**. It does not contain a server, a vertical, or platform-adapter code.
 
 ## What it is
 
