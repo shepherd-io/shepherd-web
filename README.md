@@ -88,6 +88,8 @@ bash scripts/prepush-redline-check.sh . origin/main
 
 Private terms belong outside the repository; point `REDLINE_PRIVATE_PATTERNS` at them. Do not commit credentials, platform IDs, or absolute home paths.
 
+Report vulnerabilities privately through the [security policy](SECURITY.md), never in a public issue.
+
 ## License
 
 [MIT](LICENSE)

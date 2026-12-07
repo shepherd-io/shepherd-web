@@ -1,0 +1,74 @@
+name: "🐛 Bug Report"
+description: Report a bug in the Shepherd Web shell.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug. Please search [existing issues](https://github.com/shepherd-io/shepherd-web/issues) first and confirm it still exists on the latest `main`.
+
+        **Do not paste tokens, cookies, private messages, or personal data.** Redact them before submitting.
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: A clear description of the failure, including what you expected.
+      placeholder: Describe the actual and expected behavior.
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Reproduction
+      description: Minimal steps that reproduce the issue.
+      placeholder: |
+        1. Open the shell at ...
+        2. Select ...
+        3. Click ...
+        4. Observe ...
+    validations:
+      required: true
+
+  - type: input
+    id: shell-version
+    attributes:
+      label: Shell version
+      description: The version from shell.json.
+      placeholder: "e.g. 0.1.0"
+    validations:
+      required: true
+
+  - type: input
+    id: core-version
+    attributes:
+      label: Core version or commit
+      description: The Shepherd core version or commit serving the shell.
+      placeholder: "e.g. 1cce938"
+
+  - type: input
+    id: browser
+    attributes:
+      label: Browser and OS
+      placeholder: "Safari 18 on iOS 18, Chrome 131 on macOS"
+    validations:
+      required: true
+
+  - type: textarea
+    id: console
+    attributes:
+      label: Console errors or screenshots
+      description: Redact tokens, message content, and personal data.
+      render: shell
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checklist
+      options:
+        - label: I searched existing issues and this is not a duplicate.
+          required: true
+        - label: I removed credentials, private messages, and personal data from this report.
+          required: true

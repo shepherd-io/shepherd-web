@@ -1,0 +1,58 @@
+name: "✨ Feature Request"
+description: Suggest a new capability or improvement for the Web shell.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the suggestion. Before opening this issue, search [existing issues](https://github.com/shepherd-io/shepherd-web/issues) and check whether the change belongs in the shell, the core, or a vertical panel.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What are you trying to do that the shell does not support today?
+      placeholder: Describe the workflow and who it affects.
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe the smallest useful change. Note whether it needs a shell.json contract change.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Other approaches, workarounds, or reasons this belongs in the shell rather than a vertical.
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Conversation list
+        - Message rendering
+        - Panel host / verticals
+        - Login and account menu
+        - Theme and appearance
+        - Mobile layout
+        - Accessibility
+        - Other
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checklist
+      options:
+        - label: I searched existing issues and this is not a duplicate.
+          required: true
+        - label: This request does not contain credentials or private data.
+          required: true

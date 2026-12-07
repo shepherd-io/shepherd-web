@@ -88,6 +88,8 @@ bash scripts/prepush-redline-check.sh . origin/main
 
 私有词表放在仓库外，用 `REDLINE_PRIVATE_PATTERNS` 指向它。不要提交凭据、平台 ID 或绝对 home 路径。
 
+安全漏洞请走私密渠道，见 [安全策略](SECURITY.md)，不要开公开 issue。
+
 ## 许可证
 
 [MIT](LICENSE)
